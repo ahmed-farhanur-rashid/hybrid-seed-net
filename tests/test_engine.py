@@ -1,162 +1,129 @@
-"""Training-loop precision: bf16 autocast scoped to the forward pass only."""
-from __future__ import annotations
+import json
 
-import math
-import unittest
-
+import pytest
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
 
-from hybridseednet.training.engine import PRECISION_DTYPES, train_one_epoch
-
-NUM_CLASSES = 4
-SHAPE = (3, 8, 8)
-
-
-class _Synthetic(Dataset):
-    def __init__(self, n: int = 16):
-        g = torch.Generator().manual_seed(0)
-        self.x = torch.randn(n, *SHAPE, generator=g)
-        self.y = torch.randint(0, NUM_CLASSES, (n,), generator=g)
-
-    def __len__(self):
-        return len(self.y)
-
-    def __getitem__(self, index):
-        return self.x[index], self.y[index]
+from hybridseednet.cli import main
+from hybridseednet.config import load
+from hybridseednet.data.manifest import audit
+from hybridseednet.data.splits import make_split
+from hybridseednet.models.classifier import Classifier, class_weights
+from hybridseednet.training import runs
+from hybridseednet.training.engine import train
+from hybridseednet.training.matrix import matrix
 
 
-def _tiny() -> nn.Module:
-    return nn.Sequential(
-        nn.Flatten(),
-        nn.Linear(int(math.prod(SHAPE)), NUM_CLASSES),
+def setup_run(root):
+    (root / "configs/default.yaml").write_text("""
+data: {size: 64, flip_h: 0.0, flip_v: 0.0, rotation: 0.0}
+model: {name: mobilenetv2_100}
+training: {epochs: 3, batch: 8, schedule: cosine}
+""")
+    cfg = load(root)
+    audit(root, cfg)
+    make_split(root, cfg)
+    return cfg
+
+
+def test_epoch_resume(project, monkeypatch):
+    root, _ = project
+    cfg = setup_run(root)
+    from hybridseednet.data.datasets import Samples
+
+    original = Samples.__getitem__
+    from hybridseednet.data.splits import read_split
+
+    rows, mapping, _, _ = read_split(root, cfg)
+
+    def no_test(self, i):
+        assert mapping[self.rows[i]["sample_id"]] != "test"
+        return original(self, i)
+
+    monkeypatch.setattr(Samples, "__getitem__", no_test)
+    first = train(root, cfg, stop_after=1)
+    assert first["status"] == "interrupted"
+    changes = cfg.model_copy(deep=True)
+    changes.training.lr = 0.02
+    with pytest.raises(ValueError, match="incompatible"):
+        train(root, changes, resume=first["id"])
+    for change in ["model.mode=multi_task", "data.version=absent", "data.split_version=absent"]:
+        with pytest.raises((ValueError, FileNotFoundError)):
+            train(root, load(root, overrides=[change]), resume=first["id"])
+    resumed = train(root, cfg, resume=first["id"])
+    reference = train(root, cfg)
+    assert resumed["id"] != reference["id"]
+    models = []
+    for rid in [resumed["id"], reference["id"]]:
+        run, meta, _ = runs.get(root, rid)
+        model = Classifier(cfg).eval()
+        last = runs.load_checkpoint(root, meta, "last", model)
+        models.append(model)
+        hist = last["history"]
+        assert hist[-1]["train"]["loss"] < hist[0]["train"]["loss"]
+        assert json.loads((run / "state.json").read_text())["status"] == "completed"
+    x = torch.randn(2, 3, 64, 64)
+    assert torch.equal(models[0](x)["joint"], models[1](x)["joint"])
+    run, meta, _ = runs.get(root, reference["id"])
+    with pytest.raises(ValueError, match="immutable"):
+        train(root, cfg, resume=reference["id"])
+    best = Classifier(cfg).eval()
+    runs.load_checkpoint(root, meta, "best", best)
+    again = Classifier(cfg).eval()
+    runs.load_checkpoint(root, meta, "best", again)
+    assert torch.equal(best(x)["joint"], again(x)["joint"])
+    weights = class_weights(
+        [r for r in rows if mapping[r["sample_id"]] == "train"], cfg.model.attributes
     )
+    assert torch.equal(weights["joint"], torch.ones(8))
 
 
-class PrecisionRegistryTests(unittest.TestCase):
-    def test_registry_covers_exactly_the_two_documented_modes(self):
-        self.assertEqual(set(PRECISION_DTYPES), {"fp32", "bf16"})
-        self.assertIsNone(PRECISION_DTYPES["fp32"], "fp32 must disable autocast")
-        self.assertEqual(PRECISION_DTYPES["bf16"], torch.bfloat16)
-
-    def test_unknown_precision_is_rejected_before_any_forward_pass(self):
-        model = _tiny()
-        with self.assertRaises(ValueError) as ctx:
-            train_one_epoch(model, DataLoader(_Synthetic()), nn.CrossEntropyLoss(),
-                            torch.optim.SGD(model.parameters(), lr=1e-3),
-                            torch.device("cpu"), precision="fp16")
-        self.assertIn("fp16", str(ctx.exception))
-        self.assertIn("bf16", str(ctx.exception), "error should name the valid modes")
+def test_matrix_cli(project):
+    root, _ = project
+    setup_run(root)
+    assert main(["train", "--root", str(root), "--dry-run"]) == 0
+    spec = root / "matrix.yaml"
+    spec.write_text("entries: [{}]\nseeds: [1, 2]\nmax_runs: 2\nmax_seconds: 60")
+    assert len(matrix(root, "matrix.yaml")["runs"]) == 2
+    assert not (root / "outputs").exists()
+    spec.write_text(spec.read_text().replace("1, 2", "1, 1"))
+    with pytest.raises(ValueError, match="duplicate"):
+        matrix(root, "matrix.yaml")
 
 
-class TrainOneEpochPrecisionTests(unittest.TestCase):
-    """Both modes must produce a finite, fp32-accumulated (loss, accuracy)."""
+def test_tiny_batch_overfit():
+    from hybridseednet.config import Config
+    from hybridseednet.training.engine import epoch_pass, initialize
 
-    def _run(self, precision: str):
-        model = _tiny()
-        optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
-        before = [p.clone() for p in model.parameters()]
-        loss, acc = train_one_epoch(
-            model,
-            DataLoader(_Synthetic(), batch_size=4),
-            nn.CrossEntropyLoss(),
-            optimizer,
-            torch.device("cpu"),
-            precision=precision,
-        )
-        self.assertTrue(math.isfinite(loss), f"{precision} loss not finite: {loss}")
-        self.assertGreaterEqual(acc, 0.0)
-        self.assertLessEqual(acc, 1.0)
-        self.assertTrue(
-            any(not torch.equal(b, p.detach()) for b, p in zip(before, model.parameters())),
-            "optimizer.step() never ran",
-        )
-        # The loss must accumulate at fp32 resolution. Under bf16 the scalar
-        # would land on 1/256 boundaries and the returned value would share
-        # exactly those digits.
-        self.assertAlmostEqual(loss, float(loss), places=6)
-        return loss, acc
-
-    def test_fp32(self):
-        self._run("fp32")
-
-    def test_bf16(self):
-        self._run("bf16")
-
-    def test_both_modes_take_a_real_optimizer_step(self):
-        losses = {p: self._run(p)[0] for p in ("fp32", "bf16")}
-        self.assertNotEqual(
-            losses["fp32"], losses["bf16"],
-            "identical losses would mean autocast is not actually engaged",
-        )
+    cfg = Config.model_validate({"data": {"size": 64}})
+    initialize(cfg)
+    model = Classifier(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
+    b = {
+        "image": torch.randn(8, 3, 64, 64),
+        "joint": torch.arange(8),
+        "sample_id": list(map(str, range(8))),
+        "fallback": [""] * 8,
+    }
+    history = [epoch_pass(model, [b], cfg, None, optimizer) for _ in range(8)]
+    assert history[-1]["accuracy"] == 1.0
+    assert history[-1]["loss"] < 0.25 * history[0]["loss"]
 
 
-class ConfigureNumericTests(unittest.TestCase):
-    def test_returns_the_configured_precision_and_enables_tf32(self):
-        from hybridseednet.training.experiment import configure_numeric
-        from hybridseednet.utils.config import load_config
-
-        cfg = load_config("configs/default.yaml")
-        cfg.training.precision = "bf16"
-        cfg.training.matmul_precision = "high"
-        try:
-            self.assertEqual(configure_numeric(cfg), "bf16")
-            self.assertEqual(torch.get_float32_matmul_precision(), "high")
-            self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
-        finally:
-            torch.set_float32_matmul_precision("highest")
-            torch.backends.cuda.matmul.allow_tf32 = False
-
-    def test_rejects_an_unsupported_precision(self):
-        from hybridseednet.training.experiment import configure_numeric
-        from hybridseednet.utils.config import load_config
-
-        cfg = load_config("configs/default.yaml")
-        cfg.training.precision = "float64"
-        with self.assertRaises(ValueError) as ctx:
-            configure_numeric(cfg)
-        self.assertIn("float64", str(ctx.exception))
-
-    def test_rejects_an_unsupported_matmul_precision(self):
-        from hybridseednet.training.experiment import configure_numeric
-        from hybridseednet.utils.config import load_config
-
-        cfg = load_config("configs/default.yaml")
-        cfg.training.matmul_precision = "medium"
-        with self.assertRaises(ValueError):
-            configure_numeric(cfg)
-
-    def test_matmul_precision_is_shared_with_evaluation(self):
-        """evaluate.py must reach the same kernels, or it recomputes a different number."""
-        from hybridseednet.training.experiment import apply_matmul_precision
-        from hybridseednet.utils.config import load_config
-
-        cfg = load_config("configs/default.yaml")
-        try:
-            self.assertEqual(apply_matmul_precision(cfg), "high")
-            self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
-            self.assertTrue(torch.backends.cudnn.allow_tf32)
-            cfg.training.matmul_precision = "highest"
-            self.assertEqual(apply_matmul_precision(cfg), "highest")
-            self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
-        finally:
-            torch.set_float32_matmul_precision("highest")
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-
-    def test_evaluation_applies_it_before_touching_the_model(self):
-        import inspect
-
-        from hybridseednet.training import evaluate
-
-        source = inspect.getsource(evaluate.run_evaluation)
-        self.assertLess(
-            source.index("apply_matmul_precision"),
-            source.index("get_predictions("),
-            "the kernel path must be set before any metric is computed",
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
+def test_failed_run_and_corrupt_resume(project):
+    root, _ = project
+    cfg = setup_run(root)
+    interrupted = train(root, cfg, stop_after=1)
+    run, meta, _ = runs.get(root, interrupted["id"])
+    with (root / meta["checkpoints"]["last"]).open("ab") as stream:
+        stream.write(b"corrupt")
+    with pytest.raises(ValueError, match="digest"):
+        train(root, cfg, resume=interrupted["id"])
+    assert json.loads((run / "state.json").read_text())["status"] == "failed"
+    events = json.loads((run / "events.json").read_text())
+    assert [e["status"] for e in events] == [
+        "created",
+        "running",
+        "interrupted",
+        "running",
+        "failed",
+    ]

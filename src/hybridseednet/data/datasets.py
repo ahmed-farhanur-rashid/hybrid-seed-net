@@ -1,110 +1,95 @@
-"""ImageFolder-based dataset loading, augmentation transforms, dataloaders,
-and class-imbalance weight computation."""
-from __future__ import annotations
+"""Manifest-backed tensors, geometric transforms and seeded partition loaders."""
+
+import random
+from collections import Counter
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
-from torchvision import datasets, transforms
+from PIL import ImageOps
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torchvision.transforms.functional import normalize, pil_to_tensor
 
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
-
-
-def denormalize(tensor: torch.Tensor, mean=IMAGENET_MEAN, std=IMAGENET_STD) -> torch.Tensor:
-    """Reverse ImageNet normalization for visualization purposes."""
-    t = tensor.clone()
-    for c, m, s in zip(range(3), mean, std):
-        t[c] = t[c] * s + m
-    return t.clamp(0, 1)
+from ..models.registry import ENCODERS
+from ..schema import VOCAB, confined, file_hash, joint_id
+from .images import decode, letterbox, representation
+from .splits import train_subset
 
 
-def build_transforms(cfg):
-    aug = cfg.augmentation
-    img_size = cfg.data.img_size
+def tensor_image(img, cfg, train=False):
+    img, reason = representation(img, cfg.data.view)
+    img = letterbox(img, cfg.data.size)
+    if train:
+        if random.random() < cfg.data.flip_h:
+            img = ImageOps.mirror(img)
+        if random.random() < cfg.data.flip_v:
+            img = ImageOps.flip(img)
+        if cfg.data.rotation:
+            from PIL import Image
 
-    train_transform = transforms.Compose([
-        transforms.Resize((img_size, img_size)),
-        transforms.RandomHorizontalFlip(p=aug.horizontal_flip_p),
-        transforms.RandomVerticalFlip(p=aug.vertical_flip_p),
-        transforms.RandomRotation(degrees=aug.rotation_degrees),
-        transforms.ColorJitter(
-            brightness=aug.color_jitter.brightness,
-            contrast=aug.color_jitter.contrast,
-            saturation=aug.color_jitter.saturation,
-            hue=aug.color_jitter.hue,
-        ),
-        transforms.RandomGrayscale(p=aug.grayscale_p),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-    ])
-
-    val_test_transform = transforms.Compose([
-        transforms.Resize((img_size, img_size)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-    ])
-
-    return train_transform, val_test_transform
+            img = img.rotate(
+                random.uniform(-cfg.data.rotation, cfg.data.rotation),
+                resample=Image.Resampling.BILINEAR,
+            )
+    x = pil_to_tensor(img).float().div_(255)
+    spec = ENCODERS[cfg.model.name]
+    return normalize(x, spec.mean, spec.std), reason
 
 
-def build_datasets(cfg):
-    train_transform, val_test_transform = build_transforms(cfg)
-    data_dir = cfg.data.processed_dir
+class Samples(Dataset):
+    def __init__(self, root, cfg, rows, partition):
+        self.raw = confined(root, cfg.data.raw)
+        self.rows = rows
+        self.cfg = cfg
+        self.train = partition == "train"
 
-    train_dataset = datasets.ImageFolder(root=f"{data_dir}/train", transform=train_transform)
-    val_dataset = datasets.ImageFolder(root=f"{data_dir}/val", transform=val_test_transform)
-    test_dataset = datasets.ImageFolder(root=f"{data_dir}/test", transform=val_test_transform)
+    def __len__(self):
+        return len(self.rows)
 
-    return train_dataset, val_dataset, test_dataset
+    def __getitem__(self, i):
+        row = self.rows[i]
+        path = confined(self.raw, row["relative_path"])
+        if file_hash(path) != row["sha256"]:
+            raise ValueError(f"raw identity mismatch: {row['sample_id']}")
+        img, _ = decode(path)
+        x, reason = tensor_image(img, self.cfg, self.train)
+        attrs = self.cfg.model.attributes
+        return {
+            "image": x,
+            "sample_id": row["sample_id"],
+            "path": row["relative_path"],
+            "fallback": reason,
+            "joint": joint_id([row[a] for a in attrs], attrs),
+            "attributes": {a: VOCAB[a].index(row[a]) for a in attrs},
+        }
 
 
-def build_dataloaders(cfg, train_dataset, val_dataset, test_dataset):
-    dl_cfg = cfg.dataloader
-    # A fresh iterator rebuilds its worker processes, and on Windows that means
-    # re-importing torch in every one before the first batch arrives: ~45s of an
-    # epoch spent at 0/80 (train) and again at 0/11 (val), GPU idle. Keeping the
-    # workers alive pays that once per loader instead. ``num_workers=0`` has no
-    # workers to keep and DataLoader rejects the option outright, so it is
-    # ignored there rather than raising on a legitimate single-process config.
-    persistent = bool(dl_cfg.num_workers) and bool(
-        getattr(dl_cfg, "persistent_workers", False)
+def worker_seed(worker_id):
+    seed = torch.initial_seed() % 2**32
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+def loader(root, cfg, rows, mapping, partition, epoch=0):
+    train = partition == "train"
+    subset = [r for r in rows if mapping.get(r["sample_id"]) == partition]
+    if train:
+        subset = train_subset(subset, cfg.training.train_fraction, cfg.split.seed)
+    if not subset:
+        raise ValueError(f"empty partition {partition}")
+    gen = torch.Generator().manual_seed(cfg.training.seed + epoch)
+    sampler = None
+    if train and cfg.training.balanced_sampler:
+        attrs = cfg.model.attributes
+        labels = [tuple(r[a] for a in attrs) for r in subset]
+        counts = Counter(labels)
+        sampler = WeightedRandomSampler([1 / counts[k] for k in labels], len(labels), generator=gen)
+    return DataLoader(
+        Samples(root, cfg, subset, partition),
+        batch_size=cfg.training.batch,
+        shuffle=train and sampler is None,
+        sampler=sampler,
+        num_workers=cfg.training.workers,
+        pin_memory=cfg.training.device == "cuda",
+        worker_init_fn=worker_seed,
+        generator=gen,
     )
-
-    train_loader = DataLoader(
-        train_dataset, batch_size=dl_cfg.batch_size, shuffle=True,
-        num_workers=dl_cfg.num_workers, pin_memory=dl_cfg.pin_memory,
-        persistent_workers=persistent,
-    )
-    val_loader = DataLoader(
-        val_dataset, batch_size=dl_cfg.batch_size, shuffle=False,
-        num_workers=dl_cfg.num_workers, pin_memory=dl_cfg.pin_memory,
-        persistent_workers=persistent,
-    )
-    test_loader = DataLoader(
-        test_dataset, batch_size=dl_cfg.batch_size, shuffle=False,
-        num_workers=dl_cfg.num_workers, pin_memory=dl_cfg.pin_memory,
-        persistent_workers=persistent,
-    )
-    return train_loader, val_loader, test_loader
-
-
-def compute_class_weights(train_dataset, device: torch.device, logger=None) -> torch.Tensor:
-    """Normalized inverse-frequency class weights for CrossEntropyLoss."""
-    targets = np.array(train_dataset.targets)
-    class_counts = np.bincount(targets)
-
-    if logger:
-        logger.info("Samples per class (train):")
-        for i, (cls, cnt) in enumerate(zip(train_dataset.classes, class_counts)):
-            logger.info(f"  Class {i} [{cls}]: {cnt} images")
-
-    class_weights = 1.0 / class_counts.astype(np.float32)
-    class_weights = class_weights / class_weights.sum()
-
-    if logger:
-        logger.info("Class weights (normalized inverse frequency):")
-        for i, (cls, w) in enumerate(zip(train_dataset.classes, class_weights)):
-            logger.info(f"  Class {i} [{cls}]: {w:.4f}")
-
-    return torch.tensor(class_weights, dtype=torch.float32).to(device)

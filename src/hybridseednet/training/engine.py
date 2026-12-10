@@ -1,141 +1,191 @@
-"""Single-epoch training and evaluation loops, shared by the main trainer,
-baseline comparison, and ablation study scripts."""
-from __future__ import annotations
+"""Shared training loop. Only training and validation loaders are opened here."""
+
+import json
+import random
+import time
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from sklearn.metrics import f1_score
-from tqdm import tqdm
 
-#: Training-compute precisions. ``None`` means "run the matmuls in fp32".
-#: bf16 rather than fp16 because it shares fp32's exponent range, so there is no
-#: loss-scale underflow and no GradScaler to skip steps.
-PRECISION_DTYPES: dict[str, "torch.dtype | None"] = {"fp32": None, "bf16": torch.bfloat16}
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader,
-    criterion,
-    optimizer,
-    device: torch.device,
-    grad_clip_norm: float | None = 1.0,
-    precision: str = "fp32",
-) -> tuple[float, float]:
-    """One training epoch, optionally under bf16 autocast.
-
-    ``precision`` applies to the forward matmuls only. The loss and the argmax
-    are cast back to fp32 before they are scored, so ``train_loss``/``train_acc``
-    are accumulated at fp32 precision rather than bf16's 7 mantissa bits — at
-    which ``0.9560`` would otherwise quantise to ~0.9531 and the logged history
-    would disagree with eval by a visible third decimal.
-
-    Evaluation is deliberately *not* in scope: ``evaluate_full`` and
-    ``get_predictions`` are separate functions, and autocast is a context
-    manager that cannot leak past this loop. Every metric a report cites is
-    therefore computed in fp32 regardless of ``precision``.
-    """
-    if precision not in PRECISION_DTYPES:
-        raise ValueError(f"precision must be one of {sorted(PRECISION_DTYPES)}, got {precision!r}")
-    amp_dtype = PRECISION_DTYPES[precision]
-
-    model.train()
-    total_loss, correct, total = 0.0, 0, 0
-
-    for images, labels in tqdm(loader, desc="Train", leave=False):
-        images, labels = images.to(device), labels.to(device)
-
-        optimizer.zero_grad()
-        with torch.autocast(device_type=images.device.type, dtype=amp_dtype,
-                            enabled=amp_dtype is not None):
-            logits = model(images)
-        logits_f = logits.float()
-        loss = criterion(logits_f, labels)
-        loss.backward()
-
-        if grad_clip_norm is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
-
-        optimizer.step()
-
-        total_loss += loss.item() * images.size(0)
-        preds = logits_f.argmax(dim=1)
-        correct += (preds == labels).sum().item()
-        total += images.size(0)
-
-    return total_loss / total, correct / total
+from ..data.datasets import loader
+from ..data.splits import read_split
+from ..models.classifier import Classifier, class_weights, objective, probabilities
+from . import runs
 
 
-@torch.no_grad()
-def evaluate(model: nn.Module, loader, criterion, device: torch.device) -> tuple[float, float]:
-    """Backwards-compatible (loss, accuracy) evaluation."""
-    stats = evaluate_full(model, loader, criterion, device)
-    return stats["loss"], stats["accuracy"]
+def initialize(cfg):
+    t = cfg.training
+    if t.device == "cuda" and (
+        not torch.cuda.is_available()
+        or (t.precision == "bf16" and not torch.cuda.is_bf16_supported())
+    ):
+        raise ValueError("requested CUDA device/precision unavailable")
+    random.seed(t.seed)
+    np.random.seed(t.seed)
+    torch.manual_seed(t.seed)
+    torch.use_deterministic_algorithms(t.deterministic)
+    torch.backends.cudnn.benchmark = not t.deterministic
 
 
-@torch.no_grad()
-def evaluate_full(
-    model: nn.Module,
-    loader,
-    criterion,
-    device: torch.device,
-    num_classes: int | None = None,
-) -> dict:
-    """Evaluate returning loss, accuracy and macro-F1.
-
-    Macro-F1 matters here because model selection used to key on loss alone.
-    On an 8-class problem with sizes from 72 to 664, the lowest-loss checkpoint is
-    not reliably the best-macro-F1 checkpoint, so selecting on loss and then
-    reporting F1 measures something the selection never optimised.  The shared
-    protocol selects on val macro-F1 instead.
-    """
-    model.eval()
-    total_loss, correct, total = 0.0, 0, 0
-    preds_all, labels_all = [], []
-
-    for images, labels in tqdm(loader, desc="Eval", leave=False):
-        images, labels = images.to(device), labels.to(device)
-        logits = model(images)
-        loss = criterion(logits, labels)
-
-        total_loss += loss.item() * images.size(0)
-        preds = logits.argmax(dim=1)
-        correct += (preds == labels).sum().item()
-        total += images.size(0)
-        preds_all.append(preds.cpu().numpy())
-        labels_all.append(labels.cpu().numpy())
-
-    y_true = np.concatenate(labels_all) if labels_all else np.array([])
-    y_pred = np.concatenate(preds_all) if preds_all else np.array([])
-    n = max(num_classes, 1) if num_classes else None
-    macro_f1 = (
-        float(f1_score(y_true, y_pred, labels=list(range(n)), average="macro", zero_division=0))
-        if y_true.size
-        else 0.0
-    )
+def epoch_pass(model, batches, cfg, weights, optimizer=None, deadline=None):
+    t = cfg.training
+    training = optimizer is not None
+    model.train(training)
+    total = 0.0
+    targets = []
+    preds = []
+    fallbacks = {}
+    with torch.set_grad_enabled(training):
+        for batch in batches:
+            if deadline and time.monotonic() >= deadline:
+                raise TimeoutError("execution time cap reached")
+            x = batch["image"].to(t.device)
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(t.device, dtype=torch.bfloat16, enabled=t.precision == "bf16"):
+                out = model(x)
+                loss = objective(out, batch, cfg.model, weights)
+            if not torch.isfinite(loss):
+                raise ValueError("nonfinite loss")
+            if training:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
+            total += loss.item() * len(x)
+            targets.extend(batch["joint"].tolist())
+            preds.extend(
+                probabilities(out, cfg.model.attributes)["prediction"].detach().cpu().tolist()
+            )
+            fallbacks.update({i: r for i, r in zip(batch["sample_id"], batch["fallback"]) if r})
+    labels = range(2 ** len(cfg.model.attributes))
     return {
-        "loss": total_loss / max(total, 1),
-        "accuracy": correct / max(total, 1),
-        "macro_f1": macro_f1,
+        "loss": total / len(targets),
+        "accuracy": float(np.mean(np.equal(preds, targets))),
+        "macro_f1": float(
+            f1_score(targets, preds, labels=list(labels), average="macro", zero_division=0)
+        ),
+        "samples": len(targets),
+        "fallbacks": fallbacks,
     }
 
 
-@torch.no_grad()
-def get_predictions(model: nn.Module, loader, device: torch.device):
-    """Run inference over a full loader; returns (y_true, y_pred, y_probs)."""
-    model.eval()
-    all_preds, all_labels, all_probs = [], [], []
-
-    for images, labels in tqdm(loader, desc="Predict", leave=False):
-        images = images.to(device)
-        logits = model(images)
-        probs = F.softmax(logits, dim=1)
-        preds = logits.argmax(dim=1).cpu().numpy()
-
-        all_preds.extend(preds)
-        all_labels.extend(labels.numpy())
-        all_probs.extend(probs.cpu().numpy())
-
-    return np.array(all_labels), np.array(all_preds), np.array(all_probs)
+def train(
+    root, cfg, *, dry=False, resume=None, allow_weights=False, stop_after=None, deadline=None
+):
+    rows, mapping, manifest, split = read_split(root, cfg)
+    ident = runs.identity(cfg, manifest, split)
+    if stop_after is not None and not 1 <= stop_after <= cfg.training.epochs:
+        raise ValueError("stop-after outside configured epochs")
+    if dry:
+        return {
+            "fingerprint": runs.fingerprint(ident),
+            "partitions": ["train", "val"],
+            "device": cfg.training.device,
+            "epochs": cfg.training.epochs,
+            "outputs": ["outputs/runs/<id>", f"models/{cfg.model.name}/<id>"],
+        }
+    initialize(cfg)
+    if resume:
+        run, meta, _ = runs.get(root, resume)
+        if ident != meta["identity"]:
+            raise ValueError("incompatible resume configuration, manifest or split")
+    else:
+        run, meta = runs.create(root, cfg, ident)
+    with runs.lock(run):
+        if resume and json.loads((run / "state.json").read_text())["status"] == "completed":
+            raise ValueError("completed run is immutable")
+        try:
+            runs.state(run, "running")
+            model = Classifier(cfg, allow_weights=allow_weights, restore=bool(resume)).to(
+                cfg.training.device
+            )
+            opt = torch.optim.AdamW(
+                model.parameters(), lr=cfg.training.lr, weight_decay=cfg.training.weight_decay
+            )
+            sched = (
+                torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg.training.epochs)
+                if cfg.training.schedule == "cosine"
+                else None
+            )
+            history = []
+            best = -1.0
+            best_epoch = 0
+            digests = {}
+            if resume:
+                # last.pt is the single epoch commit point. Rebuild derived history,
+                # best and artifact index if interrupted after its atomic rename.
+                ck = runs.load_checkpoint(root, meta, "last", model, recover=True)
+                opt.load_state_dict(ck["optimizer"])
+                if sched:
+                    sched.load_state_dict(ck["scheduler"])
+                history, best, best_epoch = ck["history"], ck["best"], ck["best_epoch"]
+                digests["last"] = runs.file_hash(runs.confined(root, meta["checkpoints"]["last"]))
+                if best_epoch == len(history):
+                    digests["best"] = runs.save(root, meta, "best", model, epoch=best_epoch)
+                else:
+                    digests["best"] = ck["previous_best_hash"]
+                    if digests["best"] != runs.file_hash(
+                        runs.confined(root, meta["checkpoints"]["best"])
+                    ):
+                        raise ValueError("previous best digest mismatch")
+                runs.put_json(run / "artifacts.json", digests)
+                runs.put_json(run / "history.json", history)
+                runs.restore_rng(ck["rng"])
+            for index in range(len(history), cfg.training.epochs):
+                if history and len(history) - best_epoch >= cfg.training.patience:
+                    break
+                started = time.monotonic()
+                batches = loader(root, cfg, rows, mapping, "train", index)
+                weights = (
+                    class_weights(batches.dataset.rows, cfg.model.attributes)
+                    if cfg.training.class_weights
+                    else None
+                )
+                tr = epoch_pass(model, batches, cfg, weights, opt, deadline)
+                val = epoch_pass(
+                    model, loader(root, cfg, rows, mapping, "val"), cfg, weights, deadline=deadline
+                )
+                epoch = index + 1
+                history.append(
+                    {
+                        "epoch": epoch,
+                        "train": tr,
+                        "val": val,
+                        "lr": opt.param_groups[0]["lr"],
+                        "seconds": time.monotonic() - started,
+                    }
+                )
+                if sched:
+                    sched.step()
+                if val["macro_f1"] > best:
+                    best, best_epoch = val["macro_f1"], epoch
+                digests["last"] = runs.save(
+                    root,
+                    meta,
+                    "last",
+                    model,
+                    epoch=epoch,
+                    optimizer=opt.state_dict(),
+                    scheduler=sched.state_dict() if sched else None,
+                    rng=runs.rng_state(),
+                    history=history,
+                    best=best,
+                    best_epoch=best_epoch,
+                    previous_best_hash=digests.get("best"),
+                )
+                if best_epoch == epoch:
+                    digests["best"] = runs.save(root, meta, "best", model, epoch=epoch)
+                runs.put_json(run / "artifacts.json", digests)
+                runs.put_json(run / "history.json", history)
+                if stop_after == epoch and epoch < cfg.training.epochs:
+                    runs.state(run, "interrupted", reason="requested epoch boundary")
+                    return {"id": meta["id"], "status": "interrupted"}
+            runs.state(run, "completed", best_epoch=best_epoch)
+        except (KeyboardInterrupt, TimeoutError) as exc:
+            runs.state(run, "interrupted", reason=type(exc).__name__)
+            raise
+        except Exception as exc:
+            runs.state(run, "failed", reason=str(exc))
+            raise
+    return {"id": meta["id"], "status": "completed", "best_epoch": best_epoch}
