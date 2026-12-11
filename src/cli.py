@@ -13,6 +13,30 @@ from .schema import fingerprint, vocabulary
 def parser():
     app = argparse.ArgumentParser(prog="hsn", description="Seed classification infrastructure")
     cmds = app.add_subparsers(dest="command", required=True)
+    segment = cmds.add_parser(
+        "segment", help="Development-only segmentation benchmark"
+    ).add_subparsers(dest="operation", required=True)
+    from pathlib import Path
+
+    for name in (
+        "prepare",
+        "fetch-sam",
+        "preview",
+        "predict",
+        "annotate",
+        "status",
+        "score",
+        "select",
+        "cache",
+    ):
+        item = segment.add_parser(name)
+        item.add_argument("--root", required=True, type=Path)
+        if name in ("predict", "cache"):
+            item.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+        if name == "annotate":
+            item.add_argument("--port", type=int, default=8765)
+        if name == "score":
+            item.add_argument("--role", choices=("tune", "verify"), required=True)
     opts = cmds.add_parser("config", help="Validate and print the resolved configuration")
     options(opts)
     opts.add_argument("--dry-run", action="store_true", help="Validate without writing")
@@ -36,7 +60,6 @@ def parser():
     op.add_argument("--allow-weights", action="store_true")
     op.add_argument("--stop-after", type=int, help="Pause after a committed epoch")
     op = cmds.add_parser("matrix")
-    from pathlib import Path
 
     op.add_argument("--root", type=Path, required=True)
     op.add_argument("--spec", required=True)
@@ -74,6 +97,43 @@ def parser():
 
 def dispatch(a):
     root = a.root.resolve(strict=True)
+    if a.command == "segment":
+        from .segmentation.cohort import cohort, fetch_sam
+
+        if a.operation == "fetch-sam":
+            return fetch_sam(root)
+        if a.operation == "annotate":
+            from .segmentation.review import serve
+
+            return serve(root, a.port)
+        if a.operation in ("prepare", "status"):
+            _, index, base = cohort(root)
+            return {
+                "directory": str(base),
+                "cohort": index["fingerprint"],
+                "reviewed": {
+                    role: sum(
+                        (base / "references" / c["id"] / "review.json").is_file()
+                        for c in index["cases"]
+                        if c["role"] == role
+                    )
+                    for role in ("tune", "verify")
+                },
+                "required": {"tune": 80, "verify": 120},
+            }
+        from .segmentation.benchmark import cache_selected, evaluate, preview, run, select
+
+        if a.operation == "predict":
+            return run(root, a.device)
+        if a.operation == "preview":
+            return preview(root)
+        if a.operation == "score":
+            return {
+                k: v for k, v in evaluate(root, a.role).items() if k not in ("cases", "references")
+            }
+        if a.operation == "select":
+            return select(root)
+        return cache_selected(root, a.device)
     if a.command in ("evaluate", "predict", "errors", "compare"):
         from .evaluation.report import compare, evaluate, predict
 

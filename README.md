@@ -2,6 +2,8 @@
 
 This package supports a primary-image study of recorded seed source category, crop and visible condition. The SEEDRA candidate and its matched baselines are implemented. Development controls exposed a foreground mask that selected a frame edge and treated the seed as background. The neural pilot stopped before training. The frozen cohort has 3,031 training, 757 validation and 1,262 confirmatory images. [Phase-two handover and reproduction](docs/phase_two.md)
 
+The development segmentation benchmark and local mask-review workstation are ready for annotation. [Review instructions and preliminary comparison](docs/segmentation.md)
+
 ## Quickstart
 
 From this checkout on Linux with Python 3.12 and uv, create a dedicated environment with the locked CUDA 13.0 builds. CPU execution also works with these builds. A fresh sync downloads the ML stack. The existing local checkout already has an installed CLI under `.venv/bin/hsn`.

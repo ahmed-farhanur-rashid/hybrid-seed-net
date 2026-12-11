@@ -178,3 +178,14 @@ Started at f09a874, rebuild/phase-one, with one user edit protecting the shared 
 | P4 | Stopped at entry | Zero primary-data neural runs. All twelve planned positions and their disposition appear in the experimental handover. |
 
 Final verification passed 61 CPU tests with 28 Python fork deprecation warnings in 31.52 s. Ruff lint and formatting passed. Two fits produced byte-identical predictions for all six controls on the fixed validation IDs. The handover records the area-resampling correction, audit fingerprints, numerical results, evidence paths and commands. [Phase-two handover](phase_two.md)
+
+## Segmentation benchmark and annotation handover
+
+- [x] Froze 80 tuning and 120 verification cases from distinct development components, with the three previously inspected examples kept separate.
+- [x] Ran Sobel, adaptive CIELAB, GrabCut, pretrained SAM 2.1 and hybrid localization/refinement. Verified all 203 bundles against their recorded source and prediction checksums.
+- [x] Prepared native color and padded crop examples, aligned masks, conservative background tiles, and explicit full-frame fallback behavior.
+- [x] Verified the local reviewer in Chrome on synthetic data. Candidate switching, rejection, undo, polygon correction, draft recovery, keyboard acceptance and progress tracking passed. The corrected reference retained the edited hole.
+- [x] Ran the complete offline suite. All 64 tests passed with 28 existing multiprocessing fork deprecation warnings. Ruff lint, format, lock and Git whitespace checks passed.
+- [ ] Human review, tuning selection, independent comparative scores and development-wide selected-method cache. Zero human references were present at handover. The test fixture used separate temporary storage.
+
+[Reviewer instructions, example overlays and benchmark results](segmentation.md)

@@ -1,0 +1,96 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Seed mask review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#142820;background:#f4f6f3;font:15px system-ui}header,footer,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}
+header{padding:14px 20px;background:#153a2b;color:#fff}h1{font-size:21px;margin:0 auto 0 0}main,footer{padding:10px 20px}button,input,select{font:inherit;padding:5px 9px}
+button{cursor:pointer}.primary{background:#185c3e;color:white;border:1px solid #154932}
+#stage{height:62vh;overflow:auto;background:#303431;margin:8px 0}svg{display:block;margin:auto;touch-action:none;cursor:crosshair}p{margin:7px 0}#status{font-weight:600}kbd{font:12px monospace}label{white-space:nowrap}progress{accent-color:#83dbae}
+</style>
+<header><h1>Seed mask review</h1><span id="progress"></span><progress id="meter" max="200"></progress><label>Cohort <select id="role"><option value="tune">Tuning</option><option value="verify">Verification</option></select></label></header>
+<main><div class="bar"><strong id="case"></strong><label>Candidate <select id="candidate"></select></label>
+<button id="reject">Reject candidate <kbd>R</kbd></button><button id="next">Skip image <kbd>N</kbd></button><label>Zoom <select id="zoom"><option value="1">Fit</option><option>2</option><option>4</option><option>8</option></select></label><label><input id="visible" type="checkbox" checked> Overlay <kbd>V</kbd></label></div>
+<div id="stage"><svg id="svg" xmlns="http://www.w3.org/2000/svg"><defs><mask id="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%"><image id="base" preserveAspectRatio="none"/><g id="edits"></g></mask></defs><image id="photo"/><g id="overlay"><rect id="tint" mask="url(#alpha)" fill="#32f297" opacity=".43"/><polyline id="line" fill="none" stroke="#ff3865" stroke-width="2.5" vector-effect="non-scaling-stroke"/></g></svg></div>
+<div class="bar"><label>Correction <select id="mode"><option value="include">Add foreground</option><option value="exclude">Erase foreground</option></select></label><button id="close">Close contour <kbd>C</kbd></button><button id="undo">Undo <kbd>Z</kbd></button><span id="draft"></span></div>
+<p>Click vertices or drag to trace. Include the seed surface, damage and attached fragments. Exclude frames, shadows and visible background through holes. Toggle the overlay to inspect the original. Skip unresolved cases for adjudication.</p></main>
+<footer><label>Reviewer <input id="who" maxlength="100" autocomplete="name"></label>
+<button class="primary" id="save">Accept as human-verified <kbd>Enter</kbd></button><span id="status" role="status"></span></footer>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), ns="http://www.w3.org/2000/svg";
+let queue, current, choices=[], w=1,h=1,ready=false,drag=false,timer,generation=0,revision=0,proposalReady=false,proposalRequest=0;
+let state={slot:"",regions:[],points:[],rejected:[],mode:"include"}, history=[];
+const key=id=>"seg-v1:"+queue.cohort+":"+id;
+const message=t=>el("status").textContent=t;
+async function request(path,payload){
+ const r=await fetch(path,payload?{method:"POST",headers:{"Content-Type":"application/json","X-Review-Token":queue.token},body:JSON.stringify(payload)}:{});
+ if(!r.ok)throw Error((await r.json()).error||r.statusText);return r.json()
+}
+function snapshot(){history.push(JSON.stringify(state));if(history.length>40)history.shift()}
+function data(){return {id:current.id,cohort:queue.cohort,revision,state,history:history.slice(-5),reviewer:el("who").value}}
+function store(){
+ if(!ready)return;revision=Math.max(revision+1,Date.now());const d=data(),id=current.id;
+ localStorage.setItem(key(id),JSON.stringify(d));el("draft").textContent="Draft saved in browser";
+ clearTimeout(timer);timer=setTimeout(()=>request("/draft",d).then(()=>{if(current?.id===id)el("draft").textContent="Draft saved locally"}).catch(e=>message(e.message)),350)
+}
+function syncSelect(){
+ const select=el("candidate");select.replaceChildren();
+ for(const s of [...choices,""]){let opt=new Option(s?"Candidate "+s+(state.rejected.includes(s)?" · rejected":""):"Manual outline",s);select.add(opt)}
+ select.value=state.slot;el("mode").value=state.mode;
+ const base=el("base"),seq=++proposalRequest;base.removeAttribute("href");proposalReady=!state.slot;
+ if(state.slot){
+  const img=new Image();img.onload=()=>{if(seq!==proposalRequest)return;base.setAttribute("href",img.src);proposalReady=true};
+  img.onerror=()=>{if(seq===proposalRequest)message("Candidate failed to load. Re-select it or draw a manual outline.")};
+  img.src="/mask/"+current.id+"/"+state.slot
+ }
+}
+function draw(){
+ const g=el("edits");g.replaceChildren();
+ for(const r of state.regions){const p=document.createElementNS(ns,"polygon");p.setAttribute("points",r.points.map(([x,y])=>x*w+","+y*h).join(" "));p.setAttribute("fill",r.mode==="include"?"white":"black");g.append(p)}
+ el("line").setAttribute("points",state.points.map(([x,y])=>x*w+","+y*h).join(" "));
+ el("overlay").style.display=el("visible").checked?"":"none"
+}
+function zoom(){const scale=Math.min(el("stage").clientWidth/w,el("stage").clientHeight/h)*Number(el("zoom").value);el("svg").style.width=w*scale+"px";el("svg").style.height=h*scale+"px"}
+function progress(){const all=queue.cases,group=all.filter(x=>x.role===el("role").value);el("progress").textContent=group.filter(x=>x.done).length+" / "+group.length+" verified";el("meter").value=all.filter(x=>x.done).length}
+async function openCase(id){
+ const gen=++generation;ready=false;drag=false;progress();
+ const list=queue.cases.filter(x=>x.role===el("role").value&&!x.done);
+ if(!list.length){current=null;el("stage").hidden=true;el("case").textContent="Queue complete";return}
+ current=list.find(x=>x.id===id)||list[0];id=current.id;localStorage.setItem("seg-current:"+queue.cohort+":"+current.role,id);el("case").textContent=id.slice(0,12);el("stage").hidden=false;message("Loading photograph and masks…");
+ const [meta,img]=await Promise.all([request("/case/"+id),new Promise((ok,fail)=>{let p=new Image();p.onload=()=>ok(p);p.onerror=()=>fail(Error("Image unavailable"));p.src="/image/"+id})]);
+ if(gen!==generation)return;
+ choices=meta.available;let local=JSON.parse(localStorage.getItem(key(id))||"null");
+ let d=[meta.draft,local].filter(Boolean).sort((a,b)=>b.revision-a.revision)[0];
+ state=d?.state||{slot:choices[0]||"",regions:[],points:[],rejected:[],mode:"include"};
+ history=d?.history||[];revision=d?.revision||0;w=img.naturalWidth;h=img.naturalHeight;
+ el("svg").setAttribute("viewBox","0 0 "+w+" "+h);for(const id of ["photo","base","tint","alpha"]){el(id).setAttribute("width",w);el(id).setAttribute("height",h)}
+ el("photo").setAttribute("href",img.src);el("draft").textContent=d?"Draft recovered":"";
+ ready=true;syncSelect();draw();zoom();message(!meta.ready?"Predictions pending; manual tracing is available.":choices.length?"":"All proposals failed; trace manually or skip.");
+}
+function next(){if(!current)return;const list=queue.cases.filter(x=>x.role===el("role").value&&!x.done);let i=list.findIndex(x=>x.id===current.id);return openCase(list[(i+1)%list.length]?.id)}
+function changeSlot(s){state.slot=s;state.regions=[];state.points=[];syncSelect();draw();store()}
+el("candidate").onchange=()=>{if(ready){snapshot();changeSlot(el("candidate").value)}};
+el("reject").onclick=()=>{if(!ready||!state.slot)return;snapshot();if(!state.rejected.includes(state.slot))state.rejected.push(state.slot);changeSlot(choices.find(s=>!state.rejected.includes(s))||"")};
+el("next").onclick=()=>next().catch(e=>message(e.message));el("role").onchange=()=>openCase(localStorage.getItem("seg-current:"+queue.cohort+":"+el("role").value)).catch(e=>message(e.message));
+function point(e){let p=new DOMPoint(e.clientX,e.clientY).matrixTransform(el("svg").getScreenCTM().inverse());
+ let v=[Math.max(0,Math.min(1,p.x/w)),Math.max(0,Math.min(1,p.y/h))],last=state.points.at(-1);
+ if(!last||Math.hypot((last[0]-v[0])*w,(last[1]-v[1])*h)>2){state.points.push(v);draw()}}
+el("svg").onpointerdown=e=>{if(!ready||e.button!==0)return;snapshot();drag=true;el("svg").setPointerCapture(e.pointerId);point(e)};
+el("svg").onpointermove=e=>{if(drag)point(e)};el("svg").onpointerup=el("svg").onpointercancel=()=>{if(drag){drag=false;store()}};
+el("close").onclick=()=>{if(ready&&state.points.length>=3){snapshot();state.regions.push({mode:state.mode,points:state.points});state.points=[];draw();store()}};
+el("undo").onclick=()=>{if(ready&&history.length){state=JSON.parse(history.pop());syncSelect();draw();store()}};
+el("mode").onchange=()=>{if(ready){snapshot();state.mode=el("mode").value;store()}};
+el("zoom").onchange=zoom;window.onresize=zoom;el("visible").onchange=draw;
+el("who").onchange=()=>localStorage.setItem("seg-reviewer",el("who").value.trim());
+el("save").onclick=async()=>{
+ if(!proposalReady){message("Wait for the candidate overlay to load before accepting.");return}
+ if(!ready||state.points.length||(!state.regions.length&&!state.slot)||!el("who").value.trim()){message("Enter your name and close any unfinished contours.");return}
+ if(state.rejected.includes(state.slot)&&!state.regions.length){message("Undo the rejection or correct the candidate before accepting.");return}
+ const id=current.id;el("save").disabled=true;ready=false;
+ try{await request("/confirm",{id,cohort:queue.cohort,slot:state.slot,regions:state.regions,rejected:state.rejected,reviewer:el("who").value.trim(),verified:true});
+ queue.cases.find(x=>x.id===id).done=true;localStorage.removeItem(key(id));localStorage.setItem("seg-reviewer",el("who").value.trim());await next()
+ }catch(e){ready=true;message(e.message)}finally{el("save").disabled=false}
+};
+document.onkeydown=e=>{if(e.target.matches("input,select,textarea")||e.repeat||!ready)return;
+ const k=e.key.toLowerCase();const action=({r:"reject",n:"next",z:"undo",c:"close",v:"visible",enter:"save"})[k];
+ if(action){e.preventDefault();el(action).click()}else if(k==="["||k==="]"){let j=choices.indexOf(state.slot);if(choices.length){snapshot();changeSlot(choices[(j+(k==="]"?1:-1)+choices.length)%choices.length])}}};
+request("/queue").then(q=>{queue=q;el("who").value=localStorage.getItem("seg-reviewer")||"";return openCase(localStorage.getItem("seg-current:"+q.cohort+":tune"))}).catch(e=>message(e.message))
+</script></html>
