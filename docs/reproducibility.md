@@ -21,7 +21,7 @@ The synthetic project contains five distinct PNGs per canonical class. The scrip
 ```bash
 smoke_root="$smoke_parent/project"
 rid=$(basename "$smoke_root"/outputs/runs/*)
-.venv/bin/hsn data prepare --root "$smoke_root" --dry-run
+.venv/bin/hsn data audit --root "$smoke_root" --dry-run
 .venv/bin/hsn train --root "$smoke_root" --dry-run
 OMP_NUM_THREADS=2 .venv/bin/hsn predict --root "$smoke_root" --run-id "$rid" --image "$smoke_root/data/licensed/kumra/good/0.png"
 OMP_NUM_THREADS=2 .venv/bin/hsn evaluate --root "$smoke_root" --run-id "$rid" --partition val
@@ -29,6 +29,8 @@ OMP_NUM_THREADS=2 .venv/bin/hsn evaluate --root "$smoke_root" --run-id "$rid" --
 ```
 
 For comparison, pass one or more root-relative evaluation directories to each of `hsn compare --root ROOT --left ... --right ...`. Each side must represent one model configuration with one evaluation per common training seed. Optional CNN error sheets use `hsn errors --root ROOT --run-id ID --limit 8 --cam`. Scans inspect at most eight times the output limit. Unsupported attribution layers fail explicitly.
+
+The native study has a separate ordered manual runbook. [Preprocessing and experiments](preprocessing.md)
 
 ## Primary-data dry runs
 

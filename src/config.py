@@ -30,11 +30,14 @@ class Data(Options):
         "foreground",
         "background",
         "crop",
-        "isolated",
-        "isolated_gray",
-        "padded_crop",
-        "full_frame",
+        "uncropped",
+        "cropped",
+        "segmented",
     ] = "rgb"
+    cache_version: Token = "native_v1"
+    background_descriptors: bool = False
+    translation: Annotated[float, Field(ge=0, le=0.15)] = 0
+    scale: Annotated[float, Field(ge=0, le=0.2)] = 0
     size: Annotated[int, Field(ge=32, le=1024)] = 224
     flip_h: Probability = 0.5
     flip_v: Probability = 0.5
@@ -161,10 +164,13 @@ class Config(Options):
                 "pretrained initialization requires a pinned revision and file SHA-256"
             )
         if self.model.variant not in ("A0", "projected") and self.data.view not in (
-            "isolated",
-            "padded_crop",
+            "uncropped",
+            "cropped",
+            "segmented",
         ):
             raise ValueError("evidence models require aligned RGB crop views")
+        if self.data.view == "segmented" and self.data.background_descriptors:
+            raise ValueError("segmented arms require background descriptors disabled")
         return self
 
 

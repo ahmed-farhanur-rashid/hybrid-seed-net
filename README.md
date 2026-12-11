@@ -2,7 +2,7 @@
 
 This package supports a primary-image study of recorded seed source category, crop and visible condition. The SEEDRA candidate and its matched baselines are implemented. Development controls exposed a foreground mask that selected a frame edge and treated the seed as background. The neural pilot stopped before training. The frozen cohort has 3,031 training, 757 validation and 1,262 confirmatory images. [Phase-two handover and reproduction](docs/phase_two.md)
 
-The development segmentation benchmark and local mask-review workstation are ready for annotation. [Review instructions and preliminary comparison](docs/segmentation.md)
+**Current workflow.** Review the 80 tuning and 120 verification masks, freeze a method that passes independent verification, then build the three native PNG views. The operator runs all real-data preprocessing, training and evaluation. The proposed 38-run matrix awaits approval. [Ordered commands, storage estimates and methodology](docs/preprocessing.md) · [Exact experiment matrix](docs/experiment_matrix.md) · [Annotation instructions](docs/segmentation.md)
 
 ## Quickstart
 
@@ -45,7 +45,8 @@ src/
   models/                encoder registry, native heads and SEEDRA evidence readout
   training/              shared engine, run records, checkpointing and matrix
   evaluation/            metrics, reports, comparison and diagnostics
-scripts/                 synthetic checks, pinned weight retrieval and validation patch inspection
+scripts/                 manual audit, segmentation, preparation, verification and experiment entry points
+tools/                   local mask-review launcher and browser interface
 tests/                   offline fixtures and integration checks
 docs/                    dataset, architecture, methodology, experiments and handover
 models/<model>/<run>/    local best.pt and last.pt

@@ -1,5 +1,7 @@
 # Development experiments
 
+The current approval proposal contains 38 operator-launched runs. [Run-by-run matrix](experiment_matrix.md) · [Commands and prerequisites](preprocessing.md)
+
 The fixed development run order, measured controls and stop decision are recorded in the [phase-two experimental handover](phase_two.md). All twelve neural positions are unstarted. A new isolation decision is needed before a matched neural screen can answer the intended question.
 
 The six class-aware controls use identical training and validation IDs. Missing values are imputed using training medians. Training-fitted standardized features enter multinomial logistic regression. Predictions, probabilities, mask status, class supports and confusion matrices are retained per control. The protected validation plot uses a monochrome scale.

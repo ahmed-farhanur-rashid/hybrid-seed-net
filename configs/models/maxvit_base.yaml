@@ -1,0 +1,7 @@
+model:
+  name: maxvit_base
+  mode: multi_task
+  variant: A0
+  pretrained: true
+  weights_revision: bcf319b3225471c388bc680440f9fd45db74586d
+  weights_sha256: 81cdb9d0c4697a0cee85e768bc45338ff0bdfd4c5e35058fb5d4cca75f58e100

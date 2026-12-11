@@ -1,7 +1,7 @@
 data:
-  view: isolated
+  view: segmented
   size: 384
-  rotation: 0.0
+  rotation: 15.0
 model:
   name: convnext_dino
   variant: A6

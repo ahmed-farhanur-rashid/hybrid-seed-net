@@ -3,6 +3,8 @@
 import hashlib
 import itertools
 import json
+import os
+import tempfile
 from pathlib import Path, PureWindowsPath
 
 ATTRS = ("license_status", "crop_type", "quality")
@@ -52,3 +54,21 @@ def confined(root, relative):
     ):
         raise ValueError(f"symlink or escape: {path}")
     return path
+
+
+def publish(path, write):
+    """Create once with atomic link. Reuse identical orphan payloads after a crash."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
+        write(temp)
+        temp.flush()
+        os.fsync(temp.fileno())
+        try:
+            os.link(temp.name, path)
+        except FileExistsError:
+            if file_hash(Path(temp.name)) != file_hash(path):
+                raise ValueError(f"immutable artifact differs: {path}") from None
+
+
+def publish_json(path, obj):
+    publish(path, lambda stream: stream.write(canonical(obj).encode()))

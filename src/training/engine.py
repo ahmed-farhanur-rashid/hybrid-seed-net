@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 
 import numpy as np
@@ -108,12 +109,17 @@ def train(
     root, cfg, *, dry=False, resume=None, allow_weights=False, stop_after=None, deadline=None
 ):
     rows, mapping, manifest, split = read_split(root, cfg)
-    ident = runs.identity(cfg, manifest, split)
+    from ..data.native import VIEWS
+
+    if cfg.split.kind == "frozen" and cfg.data.view not in VIEWS:
+        raise ValueError("frozen primary study requires a native offline representation")
+    ident = runs.identity(cfg, manifest, split, root, dry)
     if stop_after is not None and not 1 <= stop_after <= cfg.training.epochs:
         raise ValueError("stop-after outside configured epochs")
     if dry:
         return {
             "fingerprint": runs.fingerprint(ident),
+            "native_cache": ident["native_cache"],
             "partitions": ["train", "val"],
             "device": cfg.training.device,
             "epochs": cfg.training.epochs,
@@ -241,6 +247,11 @@ def train(
                     digests["best"] = runs.save(root, meta, "best", model, epoch=epoch)
                 runs.put_json(run / "artifacts.json", digests)
                 runs.put_json(run / "history.json", history)
+                print(
+                    f"{meta['id']} epoch {epoch}/{cfg.training.epochs}, best epoch {best_epoch}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 if stop_after == epoch and epoch < cfg.training.epochs:
                     runs.state(run, "interrupted", reason="requested epoch boundary")
                     return {"id": meta["id"], "status": "interrupted"}

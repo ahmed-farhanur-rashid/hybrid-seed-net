@@ -5,10 +5,11 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import repeat
 from pathlib import Path
@@ -133,6 +134,38 @@ def inventory(root, cfg, exact=False):
         "extensions": dict(Counter(Path(p).suffix.lower() for p in actual)),
         "missing": sorted(set(listed) - actual),
         "extra": sorted(actual - set(listed)),
+    }
+
+
+def verify_existing(root, cfg, workers=1):
+    """Check the frozen inventory and source bytes without decoding images."""
+    raw, listed, actual = source(root, cfg)
+    rows, meta = read_manifest(root, cfg)
+    if (
+        set(listed) - actual != set(meta["missing"])
+        or actual - set(listed) != set(meta["extra"])
+        or actual | set(listed) != {r["relative_path"] for r in rows}
+        or file_hash(raw / "dataset.csv") != meta["source_sha256"]
+    ):
+        raise ValueError("audited inventory differs from the source collection")
+    if not 1 <= workers <= 16:
+        raise ValueError("choose 1–16 workers")
+
+    def check(row):
+        if (
+            row["relative_path"] in actual
+            and file_hash(confined(raw, row["relative_path"])) != row["sha256"]
+        ):
+            raise ValueError(f"source digest mismatch: {row['sample_id']}")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i, _ in enumerate(pool.map(check, rows), 1):
+            if i % 100 == 0 or i == len(rows):
+                print(f"audit {i}/{len(rows)}", file=sys.stderr, flush=True)
+    return {
+        "manifest": meta["sha256"],
+        "rows": len(rows),
+        "eligible": sum(r["eligible"] for r in rows),
     }
 
 

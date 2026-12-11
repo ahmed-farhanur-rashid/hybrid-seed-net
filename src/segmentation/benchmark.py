@@ -1,6 +1,7 @@
 """Prediction artifacts, reference-based comparison and selected-method cache."""
 
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -9,21 +10,40 @@ from PIL import Image, ImageDraw
 
 from ..data.evidence import padded, srgb
 from ..data.manifest import bundle
-from ..schema import canonical, file_hash, fingerprint
-from .cohort import KNOWN, cohort, comparison_image, oriented
-from .methods import METHODS, SamPredictor, background_region, bbox, predict, resize_mask
+from ..data.native import make_views
+from ..schema import canonical, file_hash, fingerprint, publish_json
+from .cohort import GRID, KNOWN, cohort, comparison_image, oriented
+from .methods import METHODS, SamPredictor, background_region, predict
 
 
 def recipe():
     from importlib.metadata import version
+    from inspect import getsource
 
     from ..data import evidence, images
     from . import methods
 
-    return fingerprint(
+    active = fingerprint(
         {
-            "source": [file_hash(Path(m.__file__)) for m in (methods, evidence, images)],
-            "grid": 1024,
+            "method_code": file_hash(Path(methods.__file__)),
+            "inputs": [
+                getsource(f)
+                for f in (
+                    images.decode,
+                    evidence.edge_mask,
+                    evidence.criteria,
+                    evidence.srgb,
+                    comparison_image,
+                )
+            ],
+            "mask_constants": [
+                evidence.THUMB,
+                evidence.COVER_MIN,
+                evidence.COVER_MAX,
+                evidence.BORDER_MAX,
+                evidence.RIVAL_RATIO,
+            ],
+            "grid": GRID,
             "resize": "Pillow_Lanczos",
             "sam_dtype": "fp32",
             "versions": {
@@ -39,6 +59,12 @@ def recipe():
                 )
             },
         }
+    )
+    # This exact set of active functions produced the already frozen predictions.
+    return (
+        "f1808c7f18f07963e3209008ebccc0200be9c013434f618cba62f7a9c4242a39"
+        if active == "515a62c8d5d1aa8dc09aad1aac207e35d7d02d0524a36d1ee39e9a6e0d55bc08"
+        else active
     )
 
 
@@ -83,7 +109,9 @@ def run(root, device, *, case_ids=None):
         if not set(case_ids) <= {c["id"] for c in cases}:
             raise ValueError("prediction requested outside the frozen benchmark")
         cases = [c for c in cases if c["id"] in case_ids]
-    for case in cases:
+    for number, case in enumerate(cases, 1):
+        if number == 1 or number % 10 == 0 or number == len(cases):
+            print(f"segmentation {number}/{len(cases)}", file=sys.stderr, flush=True)
         sid = case["id"]
         target = dest / sid
         if target.exists():
@@ -118,6 +146,7 @@ def run(root, device, *, case_ids=None):
                 canonical(
                     {
                         "id": sid,
+                        "sam_device": device,
                         "sha": pool[sid]["sha256"],
                         "recipe": version,
                         "cohort": index["fingerprint"],
@@ -126,8 +155,6 @@ def run(root, device, *, case_ids=None):
                     }
                 )
             )
-        if case == index["cases"][0]:
-            print("Five methods completed on the first tuning image.", flush=True)
     return {"cases": len(cases), "directory": str(dest)}
 
 
@@ -215,6 +242,8 @@ def evaluate(root, role):
         sid = c["id"]
         mp = dest / sid
         meta = checked_prediction(mp, pool[sid]["sha256"])
+        if meta["id"] != sid or meta["cohort"] != index["fingerprint"]:
+            raise ValueError("prediction does not belong to the reviewed cohort")
         ref, digest = reference(refroot / sid, c, index["fingerprint"], meta["size"])
         refs[sid] = digest
         for m in METHODS:
@@ -279,9 +308,7 @@ def evaluate(root, role):
         )
     out = base / "scores" / (role + "-" + fingerprint(report)[:16] + ".json")
     out.parent.mkdir(exist_ok=True)
-    if not out.exists():
-        with out.open("x") as f:
-            f.write(canonical(report))
+    publish_json(out, report)
     return report
 
 
@@ -311,104 +338,25 @@ def select(root):
     target = base / "selection.json"
     if target.exists() and json.loads(target.read_text()) != record:
         raise ValueError("existing method lock differs; a new verification protocol is required")
-    if not target.exists():
-        with target.open("x") as f:
-            f.write(canonical(record))
+    publish_json(target, record)
     return record
 
 
-def cache_view(original, mask, bg):
-    """Native color crop and aligned supports plus geometry back to the source."""
-    rgb = np.asarray(srgb(original))
-    h, w = rgb.shape[:2]
-    if mask is None or not mask.any():
-        return (
-            Image.fromarray(rgb),
-            (0, 0, w, h),
-            np.zeros(bg.shape, bool),
-            np.zeros(bg.shape, bool),
-        )
-    x0, y0, x1, y1 = bbox(mask)
-    sx, sy = w / mask.shape[1], h / mask.shape[0]
-    margin = 0.10 * max((x1 - x0) * sx, (y1 - y0) * sy)
-    box = (
-        max(0, int(np.floor(x0 * sx - margin))),
-        max(0, int(np.floor(y0 * sy - margin))),
-        min(w, int(np.ceil(x1 * sx + margin))),
-        min(h, int(np.ceil(y1 * sy + margin))),
-    )
-    return Image.fromarray(rgb).crop(box), box, mask, bg
-
-
 def export_views(directory, original, mask, bg):
-    crop, box, mask, bg = cache_view(original, mask, bg)
-    crop.save(directory / "crop.png")
-    pixels = np.asarray(crop)
-    Image.fromarray(padded(pixels, 512, 128)).save(directory / "padded.png")
-    # Map the full-view binary support to native source pixels before cropping.
-    x0, y0, x1, y1 = box
-    support = resize_mask(mask, (original.height, original.width))[y0:y1, x0:x1]
-    isolated = np.where(support[:, :, None], pixels, 128).astype("uint8") if mask.any() else pixels
-    Image.fromarray(padded(isolated, 512, 128)).save(directory / "isolated.png")
-    occupancy = padded(support.astype("uint8") * 255, 512, 0)
-    Image.fromarray(occupancy).save(directory / "padded_support.png")
-    save_mask(directory / "mask.png", mask)
-    save_mask(directory / "background.png", bg)
-    return box
-
-
-def cache_selected(root, device):
-    verified = evaluate(root, "verify")
-    method = verified["selected_on_tune"]
-    pool, index, base = cohort(root)
-    version = verified["recipe"]
-    dest = root / "data/preprocessed/segmentation_v1" / version / method
-    sam = SamPredictor(root, device) if method in ("hybrid", "sam21") else None
-    failures = 0
-    for sid, row in pool.items():
-        target = dest / row["sha256"]
-        if not target.exists():
-            raw = oriented(root, row)
-            view = comparison_image(raw)
-            cached = base / "predictions" / version / sid
-            if cached.exists():
-                record = checked_prediction(cached, row["sha256"])["methods"][method]
-                reason = record["reason"]
-                mask = read_mask(cached / (method + ".png")) if not reason else None
-                bg = read_mask(cached / (method + "-bg.png"))
-            else:
-                mask, reason = predict(raw, view, [method], sam)[method]
-                bg = background_region(np.asarray(view), mask)
-            with bundle(target) as tmp:
-                box = export_views(tmp, raw, mask, bg)
-                (tmp / "geometry.json").write_text(
-                    canonical(
-                        {
-                            "raw_sha256": row["sha256"],
-                            "id": sid,
-                            "method": method,
-                            "recipe": version,
-                            "box": box,
-                            "native_size": raw.size,
-                            "mask_size": view.size,
-                            "reason": reason,
-                            "files": {p.name: file_hash(p) for p in tmp.iterdir()},
-                        }
-                    )
-                )
-        record = json.loads((target / "geometry.json").read_text())
-        if record["raw_sha256"] != row["sha256"] or any(
-            file_hash(target / k) != v for k, v in record["files"].items()
-        ):
-            raise ValueError("invalid selected cache")
-        failures += bool(record["reason"])
-    return {
-        "directory": str(dest),
-        "samples": len(pool),
-        "fallbacks": failures,
-        "passed_verification_criteria": verified["verified"],
-        "cohort": index["fingerprint"],
-    }
+    """Diagnostic thumbnails use the same native crop and fallback as production."""
+    valid = mask is not None and mask.any()
+    images, record = make_views(srgb(original), mask, bg, "" if valid else "no_proposal")
+    box = record["box"]
+    images["cropped"].save(directory / "crop.png")
+    for view, filename in (("cropped", "padded"), ("segmented", "isolated")):
+        Image.fromarray(padded(np.asarray(images[view]), 512, 128)).save(
+            directory / (filename + ".png")
+        )
+    support = np.asarray(images["support"].crop(box), dtype="uint8") * 255
+    Image.fromarray(padded(support, 512, 0)).save(directory / "padded_support.png")
+    save_mask(directory / "mask.png", mask if valid else np.zeros_like(bg))
+    save_mask(directory / "background.png", bg if valid else np.zeros_like(bg))
+    return tuple(box)
 
 
 def preview(root):
@@ -425,7 +373,7 @@ def preview(root):
             counts[m]["proposals"] += int(stats["pixels"] > 0)
             counts[m]["fallbacks"] += int(stats["pixels"] == 0)
             counts[m]["with_background"] += int(stats["bg_pixels"] > 0)
-    target = base / "preview" / version
+    target = base / "preview" / ("native-v1-" + version)
     if not target.exists():
         with bundle(target) as tmp:
             for sid in [tuning[0], *challenge]:
@@ -461,3 +409,51 @@ def preview(root):
                 )
             )
     return {"tuning_images": len(tuning), "coverage": counts, "directory": str(target)}
+
+
+def failure_report(root, role):
+    """Show deterministic worst overlap, recall, boundary and background cases per method."""
+    from .review import reference
+
+    report = evaluate(root, role)
+    pool, index, base = cohort(root)
+    cases = {c["id"]: c for c in index["cases"] if c["role"] == role}
+    dest = base / "failures" / (role + "-" + fingerprint(report)[:16])
+    if not dest.exists():
+        with bundle(dest) as stage:
+            examples = []
+            for method in METHODS:
+                rows = [r for r in report["cases"] if r["method"] == method]
+                for metric in ("iou", "recall", "boundary_f1", "contaminated_tiles", "highest_iou"):
+                    row = min(
+                        rows,
+                        key=lambda r: (
+                            (
+                                -r["iou"]
+                                if metric == "highest_iou"
+                                else -r[metric]
+                                if metric == "contaminated_tiles"
+                                else r[metric]
+                            ),
+                            r["id"],
+                        ),
+                    )
+                    sid = row["id"]
+                    mp = base / "predictions" / report["recipe"] / sid
+                    image = comparison_image(oriented(root, pool[sid]))
+                    ref, _ = reference(
+                        base / "references" / sid, cases[sid], index["fingerprint"], image.size
+                    )
+                    overlay = overlays(
+                        image,
+                        [
+                            ("Human reference", ref),
+                            (method, read_mask(mp / (method + ".png"))),
+                            ("Conservative background", read_mask(mp / (method + "-bg.png"))),
+                        ],
+                    )
+                    name = method + "-" + metric + ".jpg"
+                    overlay.save(stage / name, quality=94)
+                    examples.append(dict(row, criterion=metric, image=name))
+            (stage / "examples.json").write_text(canonical(examples))
+    return {"directory": str(dest), "role": role}

@@ -1,0 +1,7 @@
+model:
+  name: swinv2_base
+  mode: multi_task
+  variant: A0
+  pretrained: true
+  weights_revision: d03ed83269d552cabb3205adcfb1234907c77fa9
+  weights_sha256: 5f07af23e9511bf6fde3f09a29b5ad637196f3a3754a38323d745a77a63a1161

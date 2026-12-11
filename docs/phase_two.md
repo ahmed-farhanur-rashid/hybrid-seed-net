@@ -1,5 +1,7 @@
 # Phase-two implementation and experimental handover
 
+Historical record. The native preprocessing runbook supersedes the master-cache and pilot commands below. [Current manual workflow](preprocessing.md)
+
 11 December 2026 · `rebuild/phase-one` · starting revision `f09a87418855d5508baa185944b67c17bcd0aa70`
 
 **P4 stopped before run 1.** An accepted validation mask isolated a strip of the photographic frame and discarded the entire yellow seed. The actual outside-mask sampler counted a 16×16 square inside that seed as a background patch. This violates the P3 requirement that the control remove the seed and its silhouette. The same error invalidates the intended isolated input for matched neural comparisons. There were zero primary-data neural runs, zero pilot checkpoints and zero confirmatory model evaluations. A6's improvement over A0, A1 or A5 is unmeasured.

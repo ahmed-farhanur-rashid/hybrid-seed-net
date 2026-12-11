@@ -1,5 +1,6 @@
 """Development-only matched-cohort shortcut controls, including failed masks."""
 
+import json
 import time
 import uuid
 from collections import Counter
@@ -10,10 +11,10 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from ..data.evidence import PHOTOMETRY, cache_dir, descriptor_dir
 from ..data.manifest import bundle, write_csv
+from ..data.offline import load_index, record_dir
 from ..data.splits import read_split
-from ..schema import ATTRS, canonical, confined, file_hash
+from ..schema import ATTRS, canonical, confined, file_hash, fingerprint
 from .metrics import classification
 
 
@@ -34,28 +35,34 @@ def controls(root, cfg):
             "mask_only",
         )
     }
+    index = load_index(root, cfg)
+    if (index["manifest"], index["split"]) != (manifest, split):
+        raise ValueError("control dataset differs from the cached cohort")
     passed = []
     for r in cohort:
-        with (
-            np.load(cache_dir(root, r) / "master.npz", allow_pickle=False) as item,
-            np.load(descriptor_dir(root, r) / "values.npz", allow_pickle=False) as color,
+        sid = r["sample_id"]
+        record = json.loads(
+            (record_dir(root, cfg.data.cache_version) / (sid + ".json")).read_text()
+        )
+        if fingerprint(record) != index["records"][sid]:
+            raise ValueError("control record identity mismatch")
+        valid = record["color_valid"][0]
+        passed.append(valid)
+        for name, key, n in (
+            ("background", "background", 8),
+            ("foreground", "color_abs", 8),
+            ("relative", "color_rel", 4),
+            ("shape_texture", "shape_texture", 6),
         ):
-            valid = bool(color["color_valid"][0])
-            passed.append(valid)
-            for name, key in [
-                ("background", "background"),
-                ("foreground", "color_abs"),
-                ("relative", "color_rel"),
-                ("shape_texture", "shape_texture"),
-            ]:
-                x = np.array(item[key] if name == "shape_texture" else color[key], float)
-                if (
-                    name in ("foreground", "relative")
-                    and not color["color_valid"][int(name == "relative")]
-                ):
-                    x[:] = np.nan
-                features[name].append(x)
-            features["mask_only"].append([float(valid)])
+            x = record[key]
+            if (
+                x is None
+                or (name == "foreground" and not valid)
+                or (name == "relative" and not record["color_valid"][1])
+            ):
+                x = [np.nan] * n
+            features[name].append(x)
+        features["mask_only"].append([float(valid)])
         h, w = int(r["height"]), int(r["width"])
         features["format_geometry"].append(
             [float(r["format"] == k) for k in ("HEIF", "MPO", "JPEG")]
@@ -66,7 +73,9 @@ def controls(root, cfg):
     ids = np.array([r["sample_id"] for r in cohort])
     y = np.array([r["joint"] for r in cohort])
     passed = np.asarray(passed)
-    dest = confined(root, "outputs/reports/phase_two/controls-" + split[:12] + "-" + PHOTOMETRY)
+    dest = confined(
+        root, "outputs/reports/phase_two/controls-" + split[:12] + "-" + cfg.data.cache_version
+    )
     if dest.exists():
         dest = dest.with_name(dest.name + "-" + uuid.uuid4().hex[:8])
     summary = {}
@@ -142,7 +151,7 @@ def controls(root, cfg):
             canonical(
                 {
                     "manifest": manifest,
-                    "photometry": PHOTOMETRY,
+                    "photometry": cfg.data.cache_version,
                     "split": split,
                     "train": int(train.sum()),
                     "val": int(val.sum()),

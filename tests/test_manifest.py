@@ -1,7 +1,7 @@
 import pytest
 from PIL import Image
 
-from src.data.images import cached_view, decode, representation
+from src.data.images import decode, representation
 from src.data.manifest import audit, inventory, migration, near_pairs, read_manifest
 from src.schema import file_hash
 
@@ -29,11 +29,6 @@ def test_integrity(project):
         next(r for r in rows if r["relative_path"].endswith("extra.dng"))["extension_mismatch"]
         == "True"
     )
-    eligible = next(r for r in rows if r["eligible"])
-    target = cached_view(root, eligible, c)
-    assert cached_view(root, eligible, c) == target
-    c.data.view = "grayscale"
-    assert cached_view(root, eligible, c) != target
     pairs = [(p["first"], p["second"]) for p in near_pairs(rows)]
     assert len(pairs) == len(set(map(frozenset, pairs)))
     with pytest.raises(FileExistsError):

@@ -1,5 +1,7 @@
 # Phase 1 implementation record
 
+The current implementation checklist and validation record are in the [native preprocessing handover](preprocessing.md). This document retains the earlier milestone record.
+
 ## Starting point
 
 Clean main at a5e7675, matching local origin/main. Local branch rebuild/phase-one. No notebook in this checkout. The private specification remains at no-upload/plan.md. The user superseded every v1/v2 implementation, training and parity gate. Both architectures are historical references only. No proposed model.

@@ -1,0 +1,293 @@
+seeds:
+- 42
+max_runs: 38
+max_seconds: 604800
+entries:
+- label: convnext_dino-A0-uncropped-384
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=uncropped
+  - data.size=384
+- label: convnext_dino-A0-uncropped-512
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=uncropped
+  - data.size=512
+- label: convnext_dino-A0-cropped-384
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=cropped
+  - data.size=384
+- label: convnext_dino-A0-cropped-512
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=cropped
+  - data.size=512
+- label: convnext_dino-A0-segmented-384
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A0-segmented-512
+  stage: representation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=512
+- label: convnext_v2-A0-uncropped-384
+  stage: backbones
+  model_preset: configs/models/convnext_v2.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=uncropped
+  - data.size=384
+- label: convnext_v2-A0-cropped-384
+  stage: backbones
+  model_preset: configs/models/convnext_v2.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=cropped
+  - data.size=384
+- label: convnext_v2-A0-segmented-384
+  stage: backbones
+  model_preset: configs/models/convnext_v2.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+- label: swinv2_base-A0-uncropped-384
+  stage: backbones
+  model_preset: configs/models/swinv2_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=uncropped
+  - data.size=384
+- label: swinv2_base-A0-cropped-384
+  stage: backbones
+  model_preset: configs/models/swinv2_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=cropped
+  - data.size=384
+- label: swinv2_base-A0-segmented-384
+  stage: backbones
+  model_preset: configs/models/swinv2_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+- label: maxvit_base-A0-uncropped-384
+  stage: backbones
+  model_preset: configs/models/maxvit_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=uncropped
+  - data.size=384
+- label: maxvit_base-A0-cropped-384
+  stage: backbones
+  model_preset: configs/models/maxvit_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=cropped
+  - data.size=384
+- label: maxvit_base-A0-segmented-384
+  stage: backbones
+  model_preset: configs/models/maxvit_base.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+- label: convnext_v2-A0-segmented-512
+  stage: backbones
+  model_preset: configs/models/convnext_v2.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=512
+- label: convnext_dino-A1-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A1
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A2-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A2
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A3-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A3
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A4-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A4
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A5-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A5
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A6-segmented-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=384
+- label: convnext_dino-A5-segmented-512
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A5
+  - data.view=segmented
+  - data.size=512
+- label: convnext_dino-A6-segmented-512
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=512
+- label: convnext_dino-A6-uncropped-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=uncropped
+  - data.size=384
+- label: convnext_dino-A6-cropped-384
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=cropped
+  - data.size=384
+- label: convnext_dino-A6-cropped-384-true
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=cropped
+  - data.size=384
+  - data.background_descriptors=true
+- label: convnext_dino-A6-segmented-384-d
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=384
+  - model.remove=[D]
+- label: convnext_dino-A6-segmented-384-m
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=384
+  - model.remove=[M]
+- label: convnext_dino-A6-segmented-384-p
+  stage: evidence
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=384
+  - model.remove=[P]
+- label: convnext_dino-A0-segmented-384
+  stage: confirmation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+  seeds:
+  - 43
+  - 44
+- label: convnext_dino-A5-segmented-384
+  stage: confirmation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A5
+  - data.view=segmented
+  - data.size=384
+  seeds:
+  - 43
+  - 44
+- label: convnext_dino-A6-segmented-384
+  stage: confirmation
+  model_preset: configs/models/seedra.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A6
+  - data.view=segmented
+  - data.size=384
+  seeds:
+  - 43
+  - 44
+- label: convnext_v2-A0-segmented-384
+  stage: confirmation
+  model_preset: configs/models/convnext_v2.yaml
+  config: configs/experiments/native.yaml
+  overrides:
+  - model.variant=A0
+  - data.view=segmented
+  - data.size=384
+  seeds:
+  - 43
+  - 44

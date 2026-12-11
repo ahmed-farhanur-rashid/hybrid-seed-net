@@ -1,0 +1,7 @@
+model:
+  name: convnext_v2
+  mode: multi_task
+  variant: A0
+  pretrained: true
+  weights_revision: bea9dc139d5981aff6ce4d6d9690086e45ad8b56
+  weights_sha256: 972bcbb8d9965eca7a2f72d9592f54dfc890f9e6aef920cea4269963f46f2f42

@@ -27,42 +27,68 @@ def parser():
         "status",
         "score",
         "select",
-        "cache",
+        "failures",
     ):
         item = segment.add_parser(name)
         item.add_argument("--root", required=True, type=Path)
-        if name in ("predict", "cache"):
+        item.add_argument("--dry-run", action="store_true")
+        if name == "predict":
             item.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
         if name == "annotate":
             item.add_argument("--port", type=int, default=8765)
-        if name == "score":
+        if name in ("score", "failures"):
             item.add_argument("--role", choices=("tune", "verify"), required=True)
+    offline = cmds.add_parser("offline", help="Native PNG cache").add_subparsers(
+        dest="operation", required=True
+    )
+    for name in ("freeze", "build", "verify"):
+        op = offline.add_parser(name)
+        options(op)
+        op.add_argument("--dry-run", action="store_true")
+        op.add_argument("--workers", type=int, default=1)
+        op.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+        if name == "build":
+            op.add_argument(
+                "--sample-per-class",
+                type=int,
+                help="Prepare a training-only storage sample without publishing a dataset index",
+            )
+    status = cmds.add_parser("status")
+    status.add_argument("--root", required=True, type=Path)
     opts = cmds.add_parser("config", help="Validate and print the resolved configuration")
     options(opts)
     opts.add_argument("--dry-run", action="store_true", help="Validate without writing")
     data = cmds.add_parser("data").add_subparsers(dest="operation", required=True)
-    for name in ("audit", "prepare", "migration", "contact-sheet", "split", "freeze", "masters"):
+    for name in ("audit", "migration", "contact-sheet", "split", "freeze"):
         op = data.add_parser(name)
         options(op)
         op.add_argument("--dry-run", action="store_true")
-        if name in ("audit", "masters"):
-            op.add_argument("--workers", type=int, default=0 if name == "audit" else 4)
         if name == "audit":
+            op.add_argument("--workers", type=int, default=0)
+            op.add_argument(
+                "--verify-existing",
+                action="store_true",
+                help="Reconcile raw hashes with the audited inventory",
+            )
             op.add_argument(
                 "--exact-bytes", action="store_true", help="Hash size collisions during dry run"
             )
-        if name == "prepare":
-            op.add_argument("--sample-id", help="Cache one eligible sample")
     op = cmds.add_parser("train")
     options(op)
     op.add_argument("--dry-run", action="store_true")
     op.add_argument("--resume", metavar="RUN_ID")
     op.add_argument("--allow-weights", action="store_true")
     op.add_argument("--stop-after", type=int, help="Pause after a committed epoch")
+    resume = cmds.add_parser("resume")
+    resume.add_argument("--root", type=Path, required=True)
+    resume.add_argument("--run-id", required=True)
+    resume.add_argument("--dry-run", action="store_true")
     op = cmds.add_parser("matrix")
 
     op.add_argument("--root", type=Path, required=True)
     op.add_argument("--spec", required=True)
+    op.add_argument("--allow-weights", action="store_true")
+    op.add_argument("--stage", help="Only run the named suite stage")
     mode = op.add_mutually_exclusive_group()
     mode.add_argument("--execute-approved-spec", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
@@ -81,9 +107,17 @@ def parser():
                 "--left", nargs="+", required=True, help="Evaluation directories by seed"
             )
             op.add_argument("--right", nargs="+", required=True)
+            op.add_argument(
+                "--vary",
+                action="append",
+                choices=("view", "size", "background_descriptors"),
+                default=[],
+                help="Allow this planned preprocessing difference between paired arms",
+            )
             continue
         op.add_argument("--run-id", required=True)
         if name == "evaluate":
+            op.add_argument("--dry-run", action="store_true")
             op.add_argument("--partition", choices=("val", "test"), default="val")
             op.add_argument("--checkpoint", choices=("best", "last"), default="best")
             op.add_argument("--authorize-test", action="store_true")
@@ -97,9 +131,29 @@ def parser():
 
 def dispatch(a):
     root = a.root.resolve(strict=True)
+    if a.command == "resume":
+        from .training import runs
+        from .training.engine import train
+
+        run, meta, cfg = runs.get(root, a.run_id)
+        if a.dry_run:
+            if json.loads((run / "state.json").read_text())["status"] == "completed":
+                raise ValueError("completed run is immutable")
+            runs.verified_checkpoint(root, meta, "last", recover=True)
+            result = train(root, cfg, dry=True)
+            if result["fingerprint"] != meta["fingerprint"]:
+                raise ValueError("incompatible resume configuration, manifest or split")
+            return dict(result, resume=a.run_id)
+        return train(root, cfg, resume=a.run_id, dry=a.dry_run)
+    if a.command == "status":
+        from .training.matrix import status
+
+        return status(root)
     if a.command == "segment":
         from .segmentation.cohort import cohort, fetch_sam
 
+        if a.dry_run:
+            return {"operation": a.operation, "tuning": 80, "verification": 120, "writes": False}
         if a.operation == "fetch-sam":
             return fetch_sam(root)
         if a.operation == "annotate":
@@ -121,7 +175,7 @@ def dispatch(a):
                 },
                 "required": {"tune": 80, "verify": 120},
             }
-        from .segmentation.benchmark import cache_selected, evaluate, preview, run, select
+        from .segmentation.benchmark import evaluate, failure_report, preview, run, select
 
         if a.operation == "predict":
             return run(root, a.device)
@@ -133,11 +187,25 @@ def dispatch(a):
             }
         if a.operation == "select":
             return select(root)
-        return cache_selected(root, a.device)
+        return failure_report(root, a.role)
     if a.command in ("evaluate", "predict", "errors", "compare"):
         from .evaluation.report import compare, evaluate, predict
 
         if a.command == "evaluate":
+            if a.dry_run:
+                from .training import runs
+
+                run, meta, _ = runs.get(root, a.run_id)
+                if a.partition == "test" and not a.authorize_test:
+                    raise ValueError("test evaluation requires explicit authorization")
+                if json.loads((run / "state.json").read_text())["status"] != "completed":
+                    raise ValueError("completed run required")
+                runs.verified_checkpoint(root, meta, a.checkpoint)
+                return {
+                    "partition": a.partition,
+                    "checkpoint": meta["checkpoints"][a.checkpoint],
+                    "writes": False,
+                }
             return evaluate(root, a.run_id, a.partition, a.authorize_test, a.checkpoint)
         if a.command == "predict":
             return predict(root, a.run_id, a.image)
@@ -145,12 +213,26 @@ def dispatch(a):
             from .evaluation.diagnostics import inspect_errors
 
             return inspect_errors(root, a.run_id, a.limit, a.cam)
-        return compare(root, a.left, a.right)
+        return compare(root, a.left, a.right, a.vary)
     if a.command == "matrix":
         from .training.matrix import matrix
 
-        return matrix(root, a.spec, a.execute_approved_spec)
+        return matrix(root, a.spec, a.execute_approved_spec, a.allow_weights, a.stage)
     cfg = load(root, a.model_preset, a.config, a.set)
+    if a.command == "offline":
+        from .data.offline import freeze, process
+
+        if a.operation == "freeze":
+            return freeze(root, cfg, a.dry_run, a.device)
+        return process(
+            root,
+            cfg,
+            a.operation,
+            a.workers,
+            a.device,
+            a.dry_run,
+            getattr(a, "sample_per_class", None),
+        )
     if a.command == "controls":
         from .evaluation.controls import controls
 
@@ -172,20 +254,7 @@ def dispatch(a):
         )
     if a.command == "data":
         from .data import manifest
-        from .data.images import cached_view
 
-        if a.operation == "masters":
-            from .data.evidence import prepare_development
-
-            if a.dry_run:
-                from .data.splits import read_split
-
-                _, m, _, _ = read_split(root, cfg)
-                return {
-                    "samples": sum(p in ("train", "val") for p in m.values()),
-                    "destination": "data/preprocessed",
-                }
-            return prepare_development(root, cfg, a.workers)
         if a.operation == "freeze":
             from .data.holdout import freeze, reconcile
 
@@ -204,6 +273,8 @@ def dispatch(a):
                     manifest.inventory(root, cfg, a.exact_bytes),
                     destination=str(manifest.manifest_dir(root, cfg)),
                 )
+            if a.verify_existing:
+                return manifest.verify_existing(root, cfg, a.workers or 1)
             return manifest.audit(root, cfg, a.workers)
         if a.operation == "contact-sheet":
             from .schema import confined
@@ -217,28 +288,6 @@ def dispatch(a):
             if file_hash(root / cfg.data.raw / "dataset.csv") == SOURCE:
                 raise ValueError("use development-only diagnostic sheets for primary data")
             return manifest.contact_sheet(root, cfg, target)
-        rows, meta = manifest.read_manifest(root, cfg)
-        from .data.holdout import SOURCE
-
-        if meta["source_sha256"] == SOURCE:
-            from .data.splits import read_split
-
-            _, mapping, _, _ = read_split(root, cfg)
-            rows = [r for r in rows if mapping.get(r["sample_id"]) in ("train", "val")]
-        eligible = [
-            r for r in rows if r["eligible"] and (not a.sample_id or r["sample_id"] == a.sample_id)
-        ]
-        if not eligible:
-            raise ValueError("no matching eligible samples")
-        if a.dry_run:
-            return {
-                "eligible": len(eligible),
-                "destination": "data/preprocessed",
-                "view": cfg.data.view,
-            }
-        if not a.sample_id:
-            raise ValueError("supply --sample-id for bounded cache creation")
-        return str(cached_view(root, eligible[0], cfg))
     values = cfg.model_dump()
     return {
         "configuration": values,

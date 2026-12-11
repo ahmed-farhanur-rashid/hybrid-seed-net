@@ -102,6 +102,9 @@ def test_cli_to_report(project, capsys):
     diff = cli("evaluate", "--run-id", r2)["evaluation"]
     with pytest.raises(ValueError, match="incomparable"):
         compare(root, [e], [diff])
+    assert compare(root, [e], [diff], vary=["view"])["allowed_preprocessing_differences"] == [
+        "view"
+    ]
 
 
 def test_checkpoint_holdout_ledger(tmp_path):

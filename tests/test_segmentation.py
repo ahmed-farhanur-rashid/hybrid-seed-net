@@ -44,7 +44,7 @@ def test_original_crop_and_failure(tmp_path):
         if chosen is None:
             assert (x, y, right, bottom) == (0, 0, 149, 95)
             assert not read_mask(dest / "mask.png").any()
-            assert (dest / "isolated.png").read_bytes() == (dest / "padded.png").read_bytes()
+            assert (np.asarray(Image.open(dest / "isolated.png")) == 128).all()
 
 
 def test_review_and_locked_comparison(tmp_path, monkeypatch):
@@ -72,6 +72,8 @@ def test_review_and_locked_comparison(tmp_path, monkeypatch):
         (work / "meta.json").write_text(
             json.dumps(
                 {
+                    "id": sid,
+                    "cohort": "fixture",
                     "sha": pool[sid]["sha256"],
                     "recipe": "version",
                     "methods": methods,
@@ -103,6 +105,13 @@ def test_review_and_locked_comparison(tmp_path, monkeypatch):
     report = benchmark.evaluate(tmp_path, "verify")
     assert selected["method"] == report["selected_on_tune"] and not report["verified"]
     assert json.loads(next((tmp_path / "scores").glob("verify-*.json")).read_text()) == report
+    monkeypatch.setattr(benchmark, "oriented", lambda root, row: Image.new("RGB", (80, 64)))
+    result = benchmark.failure_report(tmp_path, "verify")
+    import pathlib
+
+    examples = pathlib.Path(result["directory"])
+    assert len(json.loads((examples / "examples.json").read_text())) == 25
+    assert len(list(examples.glob("*.jpg"))) == 25
     (dest / "base.png").write_bytes(b"changed")
     with pytest.raises(ValueError, match="starting mask"):
         reference(dest, c, "fixture", (80, 64))

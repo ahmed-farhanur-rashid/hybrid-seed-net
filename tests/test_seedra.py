@@ -4,8 +4,8 @@ import torch
 from PIL import Image, ImageDraw
 
 from src.config import Config
-from src.data.datasets import master_tensors
-from src.data.evidence import make_master, photometry
+from src.data.native import make_views
+from src.data.transforms import tensors
 from src.models.classifier import Classifier
 from src.models.seedra import EvidenceReadout, local_deviation, moments, tail_mean
 
@@ -36,7 +36,7 @@ def config(variant):
                 "variant": variant,
                 "dropout": 0.0,
             },
-            "data": {"view": "isolated", "size": 64},
+            "data": {"view": "segmented", "size": 64},
         }
     )
 
@@ -146,51 +146,22 @@ def test_stage_contract_and_roundtrip(tmp_path):
 def test_geometry():
     image = Image.new("RGB", (300, 170), (100, 100, 100))
     ImageDraw.Draw(image).ellipse((50, 42, 95, 116), fill=(240, 50, 30))
-    master = make_master(image)
-    assert bool(master["color_valid"][0])
+    mask = np.zeros((170, 300), bool)
+    mask[42:117, 50:96] = True
+    bg = ~mask
+    views, record = make_views(image, mask, bg, "")
     c = config("A6")
+    regions = views["regions"].crop(record["box"])
     c.data.flip_h = 1.0
     c.data.flip_v = 0.0
     c.data.rotation = 0
-    a = master_tensors(master, c)
-    b = master_tensors(master, c, True)
-    for k in ("image", "support", "boundary", "interior", "content"):
-        assert torch.equal(a[k].flip(-1), b[k])
-    assert a["content"].min() == 0
-    assert torch.equal(a["support"], a["boundary"] + a["interior"])
+    a = tensors(views["segmented"], regions, record, c)
+    b = tensors(views["segmented"], regions, record, c, True)
+    for key in ("image", "content", "support", "boundary", "interior"):
+        assert torch.equal(a[key].flip(-1), b[key])
     assert torch.all(a["support"] <= a["content"] + 1e-5)
-    rgb = np.full((100, 100, 3), 100, np.uint8)
-    mask = np.zeros((100, 100), bool)
-    mask[20:65, 20:65] = True
-    rgb[mask] = 200
-    abs1, rel, valid, _ = photometry(rgb, mask)
-    assert valid.all() and rel[0] > 0 and abs1.shape == (8,)
-    # A common additive change in descriptor space cancels algebraically.
-    assert np.allclose(abs1[:4] - (abs1[:4] - rel), (abs1[:4] + 0.1) - (abs1[:4] - rel + 0.1))
-    failed = master_tensors(make_master(Image.new("RGB", (200, 120), "gray")), c)
-    assert not failed["mask_valid"] and failed["support"].sum() == 0 and failed["content"].sum() > 0
-
-
-def test_area_cached_and_online_inputs_match(tmp_path):
-    from src.data.evidence import cache_dir, descriptor_dir, prepare_one
-    from src.schema import file_hash
-
-    rgb = np.random.default_rng(42).integers(0, 256, (553, 701, 3), dtype=np.uint8)
-    image = Image.fromarray(rgb)
-    ImageDraw.Draw(image).ellipse((240, 200, 390, 320), fill=(200, 200, 20))
-    path = tmp_path / "fixture.png"
-    image.save(path)
-    row = {"relative_path": path.name, "sha256": file_hash(path)}
-    prepare_one(row, tmp_path, tmp_path)
-    cfg = config("A6")
-    with (
-        np.load(cache_dir(tmp_path, row) / "master.npz") as master,
-        np.load(descriptor_dir(tmp_path, row) / "values.npz") as color,
-    ):
-        cached = master_tensors(master, cfg, color=color)
-    online = master_tensors(make_master(image), cfg)
-    for key, value in online.items():
-        if isinstance(value, torch.Tensor):
-            assert torch.equal(value, cached[key]), key
-        else:
-            assert value == cached[key]
+    assert record["color_valid"] == [True, True]
+    assert not a["color_valid"][1] and not a["color_rel"].any()
+    failed, meta = make_views(image, None, np.zeros_like(bg), "fixture_failure")
+    assert failed["uncropped"].size == failed["segmented"].size == image.size
+    assert np.all(np.array(failed["segmented"]) == 128) and meta["color_valid"] == [False, False]

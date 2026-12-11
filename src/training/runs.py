@@ -20,6 +20,7 @@ import torch
 from filelock import FileLock
 
 from ..config import Config
+from ..data.native import VIEWS
 from ..models.registry import ENCODERS
 from ..schema import canonical, confined, file_hash, fingerprint, vocabulary
 
@@ -119,9 +120,15 @@ def runtime_versions():
 def prediction_abi(source, cfg):
     # Track the active reader/encoder math without coupling predictions to CLI,
     # plotting, extra registered encoders, unrelated source files or comments.
-    files = ["schema.py", "data/images.py", "data/datasets.py", "models/classifier.py"]
-    if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop"):
-        files.append("data/evidence.py")
+    files = [
+        "schema.py",
+        "data/images.py",
+        "data/datasets.py",
+        "data/transforms.py",
+        "models/classifier.py",
+    ]
+    if cfg.data.view in VIEWS:
+        files.extend(["data/native.py", "data/offline.py"])
     if cfg.model.variant != "A0":
         files.append("models/seedra.py")
     return fingerprint(
@@ -129,14 +136,27 @@ def prediction_abi(source, cfg):
     )
 
 
-def identity(cfg, manifest, split):
+def identity(cfg, manifest, split, root=None, dry=False):
     source = Path(__file__).resolve().parents[1]
     source_hash = fingerprint(
         {p.relative_to(source).as_posix(): file_hash(p) for p in source.rglob("*.py")}
     )
+    cache = None
+    if cfg.data.view in VIEWS:
+        from ..data.offline import load_index, record_dir
+
+        folder = record_dir(root, cfg.data.cache_version)
+        if dry and not (folder / "index.json").is_file():
+            cache = "pending_manual_preprocessing"
+        else:
+            index = load_index(root, cfg)
+            if index["manifest"] != manifest or index["split"] != split:
+                raise ValueError("native cache does not match the training protocol")
+            cache = fingerprint(index)
     versions = runtime_versions()
     return {
-        "schema": 2,
+        "schema": 3,
+        "native_cache": cache,
         "prediction_contract": "canonical_named_logits_v1",
         "config": cfg.model_dump(),
         "implementation": source_hash,
@@ -163,9 +183,9 @@ def identity(cfg, manifest, split):
                 list(ENCODERS[cfg.model.name].mean),
                 list(ENCODERS[cfg.model.name].std),
             ],
-            "geometry": "gradient_b_srgb_master512_v1+area_photometry_v1"
-            if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop")
-            else "aspect_preserving_center_pad_black_bilinear_v1",
+            "geometry": "native_png_neutral_v1"
+            if cfg.data.view in VIEWS
+            else "raw_fixture_neutral_v1",
         },
         "manifest": manifest,
         "split": split,
@@ -265,7 +285,7 @@ def save(root, meta, role, model, **extra):
     return digest
 
 
-def load_checkpoint(root, meta, role, model, recover=False):
+def verified_checkpoint(root, meta, role, recover=False):
     path = confined(root, meta["checkpoints"][role])
     run = run_path(root, meta["id"])
     allowed = set()
@@ -278,6 +298,11 @@ def load_checkpoint(root, meta, role, model, recover=False):
             allowed.add(json.loads(index.read_text()).get(role))
     if file_hash(path) not in allowed:
         raise ValueError("checkpoint digest mismatch")
+    return path
+
+
+def load_checkpoint(root, meta, role, model, recover=False):
+    path = verified_checkpoint(root, meta, role, recover)
     value = torch.load(path, map_location="cpu", weights_only=True)
     if (
         value.get("schema") != 1

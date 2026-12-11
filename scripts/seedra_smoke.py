@@ -25,7 +25,7 @@ def smoke(root, weights, deterministic):
     cfg = Config.model_validate(
         {
             "model": modelcfg,
-            "data": {"size": 384, "view": "isolated"},
+            "data": {"size": 384, "view": "segmented"},
             "training": {"device": "cuda", "precision": "bf16", "deterministic": deterministic},
         }
     )

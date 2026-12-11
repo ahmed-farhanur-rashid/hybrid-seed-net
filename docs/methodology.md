@@ -1,5 +1,7 @@
 # Computational protocol
 
+The native study uses the [offline preprocessing and manual experiment protocol](preprocessing.md) for color management, input representations, augmentation and classification fallbacks.
+
 Phase two uses fixed development assignments for classical diagnostics and synthetic tensors for neural engineering checks. [Measured results](phase_two.md)
 
 ## Task and loss

@@ -1,0 +1,29 @@
+data:
+  split_version: development_frozen_v1
+  view: segmented
+  size: 384
+  rotation: 15.0
+  flip_h: 0.5
+  flip_v: 0.5
+  background_descriptors: false
+  cache_version: native_v1
+split:
+  kind: frozen
+  seed: 20261211
+  val: 0.2
+  test: 0.25
+training:
+  device: cuda
+  precision: bf16
+  deterministic: true
+  seed: 42
+  batch: 4
+  accumulation: 8
+  epochs: 20
+  patience: 6
+  lr: 0.0005
+  backbone_lr: 5.0e-05
+  weight_decay: 0.03
+  clip: 1.0
+  warmup: 0.075
+  schedule: cosine

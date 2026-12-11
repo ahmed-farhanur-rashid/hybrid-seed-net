@@ -29,7 +29,7 @@ A6 projects each stage to 192 channels with a 1×1 convolution and channel Layer
 | 1–4 | Signed positive/negative tails on stages 1 and 2. Subtract the foreground-weighted 5×5 neighborhood mean excluding the center. Require neighbor mass ≥1. For each sign reduce with weighted log-mean-exp at τ=4 in FP32. |
 | 5–8 | Boundary then interior at stages 2 and 3. Boundary covers the first quarter of normalized interior distance. A shared projection within each stage maps concatenated weighted mean and standard deviation to 192. |
 | 9–10 | Projected native context and stage-4 foreground moments. A failed mask routes the latter through the nonpadding support. |
-| 11–12 | Foreground means/standard deviations of scaled Lab and HSV saturation, followed by foreground-minus-outside mean differences. Each vector has its own projection. |
+| 11–12 | Foreground means/standard deviations of scaled Lab and HSV saturation, followed by foreground-minus-conservative-background mean differences. Each vector has its own projection. The native input policy disables the relative vector and its validity bit in background-free arms. |
 
 For positive weights, each signed tail is `[logsumexp(τr + log w) − log(sum w)]/τ`. Invalid tokens are zeroed before combination and masked from attention. The native token is always valid. Each of three learned attribute queries reads the tokens using four shared attention heads. Each binary MLP receives both the native projected context and its normalized residual query output. Equal-weight binary cross-entropy trains the three heads. Joint probabilities are products in canonical attribute order.
 

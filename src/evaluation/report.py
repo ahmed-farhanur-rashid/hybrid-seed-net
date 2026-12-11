@@ -1,6 +1,7 @@
 """Checkpoint-driven inference and immutable report bundles."""
 
 import json
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -28,7 +29,7 @@ def restore(root, rid, checkpoint="best"):
     if json.loads(confined(run, "state.json").read_text())["status"] != "completed":
         raise ValueError("completed run required")
     rows, m, manifest, split = read_split(root, cfg)
-    current = runs.identity(cfg, manifest, split)
+    current = runs.identity(cfg, manifest, split, root)
     ignored = {"implementation", "versions"}
     if {k: v for k, v in current.items() if k not in ignored} != {
         k: v for k, v in meta["identity"].items() if k not in ignored
@@ -149,7 +150,14 @@ def evaluate(root, rid, partition="val", authorize_test=False, checkpoint="best"
     records = []
     started = time.perf_counter()
     with torch.inference_mode():
-        for b in loader(root, cfg, rows, m, partition, checkpoint_access=access):
+        batches = loader(root, cfg, rows, m, partition, checkpoint_access=access)
+        for number, b in enumerate(batches, 1):
+            if number == 1 or number % 25 == 0 or number == len(batches):
+                print(
+                    f"evaluate {partition} batch {number}/{len(batches)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if not records:
                 representative = b
             preds = predict_batch(model, b["image"], cfg, b)
@@ -227,41 +235,53 @@ def predict(root, rid, image):
     _, _, cfg, rows, m, model, _ = restore(root, rid)
     if file_hash(Path(image)) in {r["sha256"] for r in rows if m.get(r["sample_id"]) == "test"}:
         raise ValueError("confirmatory image blocked from prediction")
-    img, _ = decode(Path(image))
     batch = None
-    if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop"):
+    from ..data.native import VIEWS
+
+    if cfg.data.view in VIEWS:
         from torch.utils.data import default_collate
 
-        from ..data.datasets import master_tensors
-        from ..data.evidence import make_master
+        from ..data.datasets import Samples
 
-        batch = default_collate([master_tensors(make_master(img), cfg)])
+        digest = file_hash(Path(image))
+        matches = [
+            r for r in rows if r["sha256"] == digest and m.get(r["sample_id"]) in ("train", "val")
+        ]
+        if not matches:
+            raise ValueError("offline prediction requires an audited cached development image")
+        batch = default_collate([Samples(root, cfg, matches[:1], "val")[0]])
         x, reason = batch["image"][0], batch["fallback"][0]
     else:
+        img, _ = decode(Path(image))
         x, reason = tensor_image(img, cfg)
     with torch.inference_mode():
         result = predict_batch(model, x[None], cfg, batch)[0]
     return dict(result, run_id=rid, fallback=reason, labels=vocabulary(cfg.model.attributes))
 
 
-def comparison_key(ident):
+def comparison_key(ident, vary=()):
     cfg = ident["config"]
     return [
         ident.get("prediction_contract"),
+        ident.get("native_cache"),
         ident["manifest"],
         ident["split"],
         ident["labels"],
-        cfg["data"],
+        {k: v for k, v in cfg["data"].items() if k not in vary},
         cfg["split"],
         cfg["model"]["pretrained"],
         {k: v for k, v in cfg["training"].items() if k != "seed"},
     ]
 
 
-def compare(root, left, right):
+def compare(root, left, right, vary=()):
+    if not set(vary) <= {"view", "size", "background_descriptors"}:
+        raise ValueError("unsupported paired comparison factor")
+
     def cohort(paths):
         entries = {}
         model = None
+        data = None
         for path in paths:
             dest = confined(root, path)
             e = json.loads((dest / "evaluation.json").read_text())
@@ -278,6 +298,9 @@ def compare(root, left, right):
             if seed in entries or (model and model != cfg.model.model_dump()):
                 raise ValueError("duplicate seed or mixed model in comparison cohort")
             model = cfg.model.model_dump()
+            if data is not None and data != cfg.data.model_dump():
+                raise ValueError("mixed preprocessing within a comparison arm")
+            data = cfg.data.model_dump()
             artifact = confined(dest, "predictions.json")
             if file_hash(artifact) != e["predictions_sha256"]:
                 raise ValueError("prediction artifact digest mismatch")
@@ -292,7 +315,7 @@ def compare(root, left, right):
                 "groups", {}
             )
             entries[seed] = (
-                comparison_key(meta["identity"]),
+                comparison_key(meta["identity"], vary),
                 e["partition"],
                 records,
                 grouping,
@@ -321,6 +344,7 @@ def compare(root, left, right):
     values = [r["accuracy_delta"] for r in deltas]
     return {
         "direction": "right minus left",
+        "allowed_preprocessing_differences": list(vary),
         "paired": deltas,
         "mean_delta": float(np.mean(values)),
         "across_seed_sd": float(np.std(values, ddof=1)) if len(values) > 1 else None,
