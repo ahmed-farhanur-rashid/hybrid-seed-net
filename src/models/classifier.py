@@ -10,15 +10,42 @@ from .registry import ENCODERS
 
 
 class Classifier(nn.Module):
-    def __init__(self, cfg, *, allow_weights=False, restore=False):
+    def __init__(self, cfg, *, allow_weights=False, restore=False, root=None):
         super().__init__()
         spec = ENCODERS[cfg.model.name]
         pretrained = cfg.model.pretrained and not restore
         if pretrained and not allow_weights:
             raise ValueError("pretrained initialization requires explicit weight authorization")
-        self.encoder = timm.create_model(spec.weights, pretrained=pretrained, num_classes=0)
+        kwargs = {}
+        if pretrained:
+            import json
+
+            from ..schema import confined, file_hash
+
+            directory = confined(root, "outputs/pretrained/" + spec.weights)
+            path = confined(directory, "model.safetensors")
+            provenance = json.loads(confined(directory, "provenance.json").read_text())
+            if (
+                provenance["revision"] != cfg.model.weights_revision
+                or provenance["sha256"] != cfg.model.weights_sha256
+                or provenance["tag"] != spec.weights
+                or file_hash(path) != cfg.model.weights_sha256
+            ):
+                raise ValueError("pretrained artifact identity mismatch")
+            kwargs["pretrained_cfg_overlay"] = {"file": str(path), "hf_hub_id": None, "url": None}
+        self.encoder = timm.create_model(
+            spec.weights, pretrained=pretrained, num_classes=0, **kwargs
+        )
         if getattr(self.encoder, "head_hidden_size", self.encoder.num_features) != spec.features:
             raise ValueError("encoder feature width differs from registry")
+        self.evidence = None
+        if cfg.model.variant != "A0":
+            from .seedra import EvidenceReadout
+
+            self.evidence = EvidenceReadout(
+                cfg.model, [f["num_chs"] for f in self.encoder.feature_info], spec.features
+            )
+            return
         attrs = cfg.model.attributes
         self.heads = nn.ModuleDict()
         if cfg.model.mode != "multi_task":
@@ -26,7 +53,10 @@ class Classifier(nn.Module):
         if cfg.model.mode != "joint":
             self.heads.update({a: nn.Linear(spec.features, 2) for a in attrs})
 
-    def forward(self, x):
+    def forward(self, x, batch=None):
+        if self.evidence is not None:
+            final, stages = self.encoder.forward_intermediates(x)
+            return self.evidence(stages, self.encoder.forward_head(final, pre_logits=True), batch)
         features = self.encoder(x)
         return {name: head(features) for name, head in self.heads.items()}
 

@@ -24,7 +24,17 @@ class Data(Options):
     raw: Literal["data", "data/raw"] = "data"
     version: Token = "primary_v1"
     split_version: Token = "development_v1"
-    view: Literal["rgb", "grayscale", "foreground", "background", "crop"] = "rgb"
+    view: Literal[
+        "rgb",
+        "grayscale",
+        "foreground",
+        "background",
+        "crop",
+        "isolated",
+        "isolated_gray",
+        "padded_crop",
+        "full_frame",
+    ] = "rgb"
     size: Annotated[int, Field(ge=32, le=1024)] = 224
     flip_h: Probability = 0.5
     flip_v: Probability = 0.5
@@ -32,15 +42,22 @@ class Data(Options):
 
 
 class Protocol(Options):
-    kind: Literal["stratified", "grouped", "cross_wave"] = "stratified"
+    kind: Literal["stratified", "grouped", "cross_wave", "frozen"] = "stratified"
     holdout_wave: str | None = None
     val: PositiveFloat = 0.15
-    test: PositiveFloat = 0.15
+    test: PositiveFloat | None = None
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)] = 42
 
     @model_validator(mode="after")
     def feasible(self):
-        if self.val + self.test >= 1 or bool(self.holdout_wave) != (self.kind == "cross_wave"):
+        if self.kind == "cross_wave":
+            if self.test is not None:
+                raise ValueError("cross-wave holdout determines its own size; set split.test=null")
+        elif self.test is None:
+            self.test = 0.15
+        if self.val + (self.test or 0) >= 1 or bool(self.holdout_wave) != (
+            self.kind == "cross_wave"
+        ):
             raise ValueError("invalid partition fractions or holdout wave")
         return self
 
@@ -48,6 +65,30 @@ class Protocol(Options):
 class Model(Options):
     name: Token = "resnet18"
     pretrained: bool = False
+    variant: Literal[
+        "A0",
+        "projected",
+        "A1",
+        "A2",
+        "A3",
+        "A4",
+        "A5",
+        "A6",
+        "stage_queries",
+        "stage_all",
+        "spatial_queries",
+        "simam",
+    ] = "A0"
+    width: Annotated[int, Field(ge=4, multiple_of=4)] = 192
+    tau: Annotated[float, Field(ge=0.5, le=16)] = 4
+    dropout: Probability = 0.1
+    remove: list[Literal["D", "M", "P"]] = Field(default_factory=list)
+    reference: Literal["local", "global"] = "local"
+    tail: Literal["lse", "mean", "magnitude"] = "lse"
+    regions: Literal["bands", "foreground"] = "bands"
+    photometry: Literal["both", "absolute", "relative"] = "both"
+    weights_sha256: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    weights_revision: str | None = Field(None, pattern=r"^[0-9a-f]{40}$")
     mode: Literal["joint", "multi_task", "joint_aux"] = "joint"
     attributes: list[str] = list(ATTRS)
     task_weights: list[PositiveFloat] | None = None
@@ -75,6 +116,10 @@ class Training(Options):
     lr: PositiveFloat = 0.001
     weight_decay: Annotated[float, Field(ge=0)] = 0.01
     schedule: Literal["constant", "cosine"] = "constant"
+    backbone_lr: PositiveFloat | None = None
+    accumulation: PositiveInt = 1
+    warmup: Annotated[float, Field(ge=0, lt=1)] = 0
+    clip: PositiveFloat = 1.0
     patience: PositiveInt = 5
     device: Literal["cpu", "cuda"] = "cpu"
     precision: Literal["fp32", "bf16"] = "fp32"
@@ -102,6 +147,24 @@ class Config(Options):
         spec = ENCODERS.get(self.model.name)
         if spec is None or self.data.size not in spec.sizes:
             raise ValueError(f"unsupported model/resolution: {self.model.name} at {self.data.size}")
+        if self.model.variant != "A0" and (
+            self.model.name not in ("convnext_dino", "convnext_v2", "convnext_tiny")
+            or self.model.mode != "multi_task"
+        ):
+            raise ValueError(
+                "evidence variants require a hierarchical encoder and binary task heads"
+            )
+        if self.model.pretrained and not (
+            self.model.weights_sha256 and self.model.weights_revision
+        ):
+            raise ValueError(
+                "pretrained initialization requires a pinned revision and file SHA-256"
+            )
+        if self.model.variant not in ("A0", "projected") and self.data.view not in (
+            "isolated",
+            "padded_crop",
+        ):
+            raise ValueError("evidence models require aligned RGB crop views")
         return self
 
 

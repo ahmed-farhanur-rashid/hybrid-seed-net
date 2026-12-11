@@ -3,21 +3,21 @@ import json
 import pytest
 import torch
 
-from hybridseednet.cli import main
-from hybridseednet.config import load
-from hybridseednet.data.manifest import audit
-from hybridseednet.data.splits import make_split
-from hybridseednet.models.classifier import Classifier, class_weights
-from hybridseednet.training import runs
-from hybridseednet.training.engine import train
-from hybridseednet.training.matrix import matrix
+from src.cli import main
+from src.config import load
+from src.data.manifest import audit
+from src.data.splits import make_split
+from src.models.classifier import Classifier, class_weights
+from src.training import runs
+from src.training.engine import train
+from src.training.matrix import matrix
 
 
 def setup_run(root):
     (root / "configs/default.yaml").write_text("""
 data: {size: 64, flip_h: 0.0, flip_v: 0.0, rotation: 0.0}
 model: {name: mobilenetv2_100}
-training: {epochs: 3, batch: 8, schedule: cosine}
+training: {epochs: 3, batch: 8, workers: 2, class_weights: true, schedule: cosine}
 """)
     cfg = load(root)
     audit(root, cfg)
@@ -28,10 +28,10 @@ training: {epochs: 3, batch: 8, schedule: cosine}
 def test_epoch_resume(project, monkeypatch):
     root, _ = project
     cfg = setup_run(root)
-    from hybridseednet.data.datasets import Samples
+    from src.data.datasets import Samples
 
     original = Samples.__getitem__
-    from hybridseednet.data.splits import read_split
+    from src.data.splits import read_split
 
     rows, mapping, _, _ = read_split(root, cfg)
 
@@ -91,8 +91,8 @@ def test_matrix_cli(project):
 
 
 def test_tiny_batch_overfit():
-    from hybridseednet.config import Config
-    from hybridseednet.training.engine import epoch_pass, initialize
+    from src.config import Config
+    from src.training.engine import epoch_pass, initialize
 
     cfg = Config.model_validate({"data": {"size": 64}})
     initialize(cfg)

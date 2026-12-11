@@ -1,8 +1,8 @@
 import pytest
 
-from hybridseednet.cli import main
-from hybridseednet.config import load
-from hybridseednet.schema import fingerprint, joint_id, vocabulary
+from src.cli import main
+from src.config import load
+from src.schema import fingerprint, joint_id, vocabulary
 
 
 def test_layers(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 """Local run identity, atomic artifacts, restricted checkpoint loading."""
 
+import ast
 import hashlib
 import importlib.metadata as md
 import json
@@ -115,26 +116,56 @@ def runtime_versions():
     }
 
 
+def prediction_abi(source, cfg):
+    # Track the active reader/encoder math without coupling predictions to CLI,
+    # plotting, extra registered encoders, unrelated source files or comments.
+    files = ["schema.py", "data/images.py", "data/datasets.py", "models/classifier.py"]
+    if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop"):
+        files.append("data/evidence.py")
+    if cfg.model.variant != "A0":
+        files.append("models/seedra.py")
+    return fingerprint(
+        {p: ast.dump(ast.parse((source / p).read_text()), include_attributes=False) for p in files}
+    )
+
+
 def identity(cfg, manifest, split):
     source = Path(__file__).resolve().parents[1]
     source_hash = fingerprint(
         {p.relative_to(source).as_posix(): file_hash(p) for p in source.rglob("*.py")}
     )
+    versions = runtime_versions()
     return {
-        "schema": 1,
+        "schema": 2,
+        "prediction_contract": "canonical_named_logits_v1",
         "config": cfg.model_dump(),
         "implementation": source_hash,
-        "versions": runtime_versions(),
+        "prediction_abi": prediction_abi(source, cfg),
+        "versions": versions,
+        "prediction_runtime": {
+            k: versions[k]
+            for k in (
+                "torch",
+                "torchvision",
+                "timm",
+                "numpy",
+                "pillow",
+                "pillow-heif",
+                "opencv-python-headless",
+            )
+        },
         "protocol_constants": {
             "optimizer": "AdamW",
-            "gradient_clip": 1.0,
+            "gradient_clip": cfg.training.clip,
             "selection": "val.macro_f1_all",
-            "tie": "earliest",
+            "tie": "exact_accuracy_then_earliest",
             "normalization": [
                 list(ENCODERS[cfg.model.name].mean),
                 list(ENCODERS[cfg.model.name].std),
             ],
-            "geometry": "aspect_preserving_center_pad_black_bilinear_v1",
+            "geometry": "gradient_b_srgb_master512_v1+area_photometry_v1"
+            if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop")
+            else "aspect_preserving_center_pad_black_bilinear_v1",
         },
         "manifest": manifest,
         "split": split,
@@ -172,6 +203,17 @@ def create(root, cfg, ident):
             "git": git_info(),
         },
     }
+    import zipfile
+
+    source = Path(__file__).resolve().parents[1]
+    with zipfile.ZipFile(run / "source.zip", "x", zipfile.ZIP_DEFLATED) as snapshot:
+        for p in sorted(source.rglob("*.py")):
+            snapshot.write(p, p.relative_to(source))
+    if cfg.model.pretrained:
+        tag = ENCODERS[cfg.model.name].weights
+        meta["pretrained"] = json.loads(
+            confined(root, f"outputs/pretrained/{tag}/provenance.json").read_text()
+        )
     put_json(run / "metadata.json", meta)
     state(run, "created")
     return run, meta

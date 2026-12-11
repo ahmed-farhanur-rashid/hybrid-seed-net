@@ -5,9 +5,9 @@ import time
 
 import torch
 
-from hybridseednet.config import Config
-from hybridseednet.models.classifier import Classifier
-from hybridseednet.training.engine import epoch_pass, initialize
+from src.config import Config
+from src.models.classifier import Classifier
+from src.training.engine import epoch_pass, initialize
 
 
 def main():

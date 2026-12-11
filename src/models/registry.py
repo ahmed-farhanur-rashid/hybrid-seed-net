@@ -14,6 +14,10 @@ class Encoder:
 
 
 ENCODERS = {
+    "convnext_dino": Encoder("convnext_base.dinov3_lvd1689m", 1024, (224, 384, 512)),
+    "convnext_v2": Encoder("convnextv2_base.fcmae_ft_in22k_in1k_384", 1024, (224, 384, 512)),
+    "swinv2_base": Encoder("swinv2_base_window12to24_192to384.ms_in22k_ft_in1k", 1024, (384,)),
+    "maxvit_base": Encoder("maxvit_base_tf_384.in21k_ft_in1k", 768, (384,), (0.5,) * 3, (0.5,) * 3),
     "resnet18": Encoder("resnet18.a1_in1k", 512, cam="layer4"),
     "mobilenetv2_100": Encoder("mobilenetv2_100.ra_in1k", 1280, cam="conv_head"),
     "mobilenetv3_large_100": Encoder("mobilenetv3_large_100.ra_in1k", 1280),

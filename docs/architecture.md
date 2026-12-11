@@ -4,6 +4,10 @@ The active package uses standard timm 1.0.30 encoders and newly implemented pool
 
 | CLI model name | Pooled width | Supported sizes |
 |---|---:|---|
+| convnext_dino | 1024 | 224, 384, 512 |
+| convnext_v2 | 1024 | 224, 384, 512 |
+| swinv2_base | 1024 | 384 |
+| maxvit_base | 768 | 384 |
 | resnet18 | 512 | 64, 224, 384 |
 | mobilenetv2_100 | 1280 | 64, 224, 384 |
 | mobilenetv3_large_100 | 1280 | 64, 224, 384 |
@@ -14,7 +18,22 @@ The active package uses standard timm 1.0.30 encoders and newly implemented pool
 | mobilevit_s | 640 | 224, 256, 384 |
 | maxvit_tiny_tf_224 | 512 | 224 |
 
-The encoder returns a pooled batch × feature matrix. The head dictionary returns `joint` logits and/or named binary logits for the selected attributes. Future implementation can register an approved encoder and expose these same named logits to the existing objective, trainer and evaluator. A network with task-conditioned branches can implement the same output contract. Phase 1 establishes no new seed architecture.
+## SEEDRA and matched controls
+
+A0 uses the encoder's native pooled feature and independent heads. For hierarchical variants, a single timm forward returns the four stages and the native final map. The native pooling path preserves the pretrained final normalization. The tested DINOv3 Base widths are 128, 256, 512 and 1,024, with strides 4, 8, 16 and 32.
+
+A6 projects each stage to 192 channels with a 1×1 convolution and channel LayerNorm at each position. Its ordered sequence has twelve tokens.
+
+| Positions | Evidence and calculation |
+|---|---|
+| 1–4 | Signed positive/negative tails on stages 1 and 2. Subtract the foreground-weighted 5×5 neighborhood mean excluding the center. Require neighbor mass ≥1. For each sign reduce with weighted log-mean-exp at τ=4 in FP32. |
+| 5–8 | Boundary then interior at stages 2 and 3. Boundary covers the first quarter of normalized interior distance. A shared projection within each stage maps concatenated weighted mean and standard deviation to 192. |
+| 9–10 | Projected native context and stage-4 foreground moments. A failed mask routes the latter through the nonpadding support. |
+| 11–12 | Foreground means/standard deviations of scaled Lab and HSV saturation, followed by foreground-minus-outside mean differences. Each vector has its own projection. |
+
+For positive weights, each signed tail is `[logsumexp(τr + log w) − log(sum w)]/τ`. Invalid tokens are zeroed before combination and masked from attention. The native token is always valid. Each of three learned attribute queries reads the tokens using four shared attention heads. Each binary MLP receives both the native projected context and its normalized residual query output. Equal-weight binary cross-entropy trains the three heads. Joint probabilities are products in canonical attribute order.
+
+A1 concatenates projected stage means. A2, A3 and A4 add the local, regional and chromatic streams respectively. A5 applies a concatenation MLP sized to approximate A6 readout capacity on the same evidence. The projected native head, generic stage queries, stage means plus all three streams, final spatial queries and SimAM-like reweighting are configurable controls. Individual streams, reference region, pooling statistic and absolute/relative photometry are switchable. These controls received synthetic verification. Observed image isolation failed the prerequisite for primary neural training. [Development evidence](phase_two.md)
 
 ## Historical source at a5e7675
 

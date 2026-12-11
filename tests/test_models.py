@@ -1,16 +1,17 @@
 import pytest
 import torch
 
-from hybridseednet.config import Config
-from hybridseednet.models.classifier import Classifier, objective, probabilities
-from hybridseednet.models.registry import ENCODERS
+from src.config import Config
+from src.models.classifier import Classifier, objective, probabilities
+from src.models.registry import ENCODERS
 
 
 @pytest.mark.parametrize("name", list(ENCODERS))
 def test_encoder(name):
-    cfg = Config.model_validate({"model": {"name": name}})
+    size = 224 if 224 in ENCODERS[name].sizes else 384
+    cfg = Config.model_validate({"model": {"name": name}, "data": {"size": size}})
     model = Classifier(cfg)
-    out = model(torch.randn(2, 3, 224, 224))
+    out = model(torch.randn(2, 3, size, size))
     assert out["joint"].shape == (2, 8)
     out["joint"].mean().backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

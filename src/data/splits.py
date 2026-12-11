@@ -111,7 +111,7 @@ def assign(rows, protocol):
                 mapping.update({r["sample_id"]: "test" for r in g})
             else:
                 inner.append(g)
-        val = protocol.val / (1 - protocol.test)
+        val = protocol.val
         mapping.update(allocate(inner, PARTS[:2], [1 - val, val], protocol.seed))
     else:
         mapping = allocate(
@@ -130,6 +130,10 @@ def split_dir(root, cfg):
 
 def make_split(root, cfg, dry=False):
     rows, meta = read_manifest(root, cfg)
+    from .holdout import SOURCE
+
+    if meta["source_sha256"] == SOURCE or cfg.split.kind == "frozen":
+        raise ValueError("use data freeze for the primary collection")
     mapping = assign(rows, cfg.split)
     counts = validate(rows, mapping)
     sizes = Counter(mapping.values())
@@ -158,10 +162,26 @@ def make_split(root, cfg, dry=False):
 def read_split(root, cfg):
     rows, meta = read_manifest(root, cfg)
     split = json.loads(confined(split_dir(root, cfg), "split.json").read_text())
+    from .holdout import PARTITION, SOURCE, VERSION
+
+    primary = meta["source_sha256"] == SOURCE
+    if primary and (
+        cfg.split.kind != "frozen"
+        or cfg.data.split_version != VERSION
+        or split.get("partition_sha256") != PARTITION
+    ):
+        raise ValueError("primary dataset requires verified frozen partition")
+    if primary and (
+        fingerprint(sorted(i for i, p in split["mapping"].items() if p == "test"))
+        != "aab93147f2f4a286002c1a063fd1db50492ec0391d61fa787c3bbedce95af98e"
+        or split.get("fingerprint")
+        != "c2c9f8f7999f3386e4de81e03f8eb20eb8dc695618c459a708f96384b445e918"
+    ):
+        raise ValueError("fixed primary holdout or development assignments changed")
     identity = split.pop("fingerprint")
     if (
         fingerprint(split) != identity
-        or split["algorithm"] != 1
+        or split["algorithm"] != (2 if primary else 1)
         or split["manifest"] != meta["sha256"]
         or split["protocol"] != cfg.split.model_dump()
         or split["labels"] != vocabulary()

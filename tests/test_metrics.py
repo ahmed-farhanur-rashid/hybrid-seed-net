@@ -3,14 +3,14 @@ import json
 import numpy as np
 import pytest
 
-from hybridseednet.cli import main
-from hybridseednet.config import Config
-from hybridseednet.data.images import decode
-from hybridseednet.data.manifest import audit
-from hybridseednet.data.splits import make_split, read_split
-from hybridseednet.evaluation.diagnostics import classical, features
-from hybridseednet.evaluation.metrics import binary, classification, summarize
-from hybridseednet.evaluation.report import compare, coverage
+from src.cli import main
+from src.config import Config
+from src.data.images import decode
+from src.data.manifest import audit
+from src.data.splits import make_split, read_split
+from src.evaluation.diagnostics import classical, features
+from src.evaluation.metrics import binary, classification, summarize
+from src.evaluation.report import compare, coverage
 
 
 def test_hand_calculations():
@@ -80,7 +80,21 @@ def test_cli_to_report(project, capsys):
     )
     other = cli("evaluate", "--run-id", rid)["evaluation"]
     assert e != other and compare(root, [e], [other])["mean_delta"] == 0.0
-    pred = cli("predict", "--image", str(next((root / "data").rglob("*.png"))), "--run-id", rid)
+    rows, mapping, _, _ = read_split(root, Config.model_validate({"data": {"size": 64}}))
+
+    def fixture_image(partition):
+        return str(
+            root
+            / "data"
+            / next(r["relative_path"] for r in rows if mapping.get(r["sample_id"]) == partition)
+        )
+
+    assert main(["predict", "--image", fixture_image("test"), "--run-id", rid, *common]) == 2
+    assert (
+        main(["evaluate", "--run-id", rid, "--partition", "test", "--authorize-test", *common]) == 2
+    )
+    capsys.readouterr()
+    pred = cli("predict", "--image", fixture_image("val"), "--run-id", rid)
     assert len(pred["probability"]) == 8
     assert cli("errors", "--run-id", rid, "--limit", "2", "--cam")
     (root / "configs/default.yaml").write_text("data: {size: 64, view: grayscale}")
@@ -88,3 +102,57 @@ def test_cli_to_report(project, capsys):
     diff = cli("evaluate", "--run-id", r2)["evaluation"]
     with pytest.raises(ValueError, match="incomparable"):
         compare(root, [e], [diff])
+
+
+def test_checkpoint_holdout_ledger(tmp_path):
+    from src.data.datasets import Samples, loader
+    from src.data.holdout import record_access
+    from src.schema import canonical
+
+    with pytest.raises(ValueError, match="approved checkpoint"):
+        loader(tmp_path, Config(), [], {}, "test")
+    with pytest.raises(ValueError, match="logged checkpoint"):
+        Samples(tmp_path, Config(), [], "test")
+    args = ("run", "checkpoint", "split", "holdout")
+    with pytest.raises(ValueError, match="no approved"):
+        record_access(tmp_path, *args)
+    base = tmp_path / "outputs/confirmatory"
+    base.mkdir(parents=True)
+    fields = ("run_id", "checkpoint_sha256", "split", "holdout")
+    entry = dict(zip(fields, args), intent="final_evaluation")
+    (base / "allowlist.json").write_text(canonical([entry]))
+    with pytest.raises(ValueError, match="no approved"):
+        record_access(tmp_path, args[0], "other", *args[2:])
+    record_access(tmp_path, *args)
+    with pytest.raises(ValueError, match="already consumed"):
+        record_access(tmp_path, *args)
+    event = json.loads((base / "access.jsonl").read_text())
+    assert event.pop("at") and event == entry
+
+
+def test_prediction_compatibility(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from src.evaluation.report import comparison_key
+    from src.training.runs import prediction_abi
+
+    cfg = Config()
+    source = tmp_path / "src"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "src", source)
+    abi = prediction_abi(source, cfg)
+    (source / "models/other.py").write_text("class Unrelated: pass")
+    active = source / "models/classifier.py"
+    original = active.read_text()
+    active.write_text(original + "\n# An unrelated comment.\n")
+    assert prediction_abi(source, cfg) == abi
+    active.write_text(original.replace("features = self.encoder(x)", "features = -self.encoder(x)"))
+    assert prediction_abi(source, cfg) != abi
+
+    def identity(model, seed):
+        c = Config.model_validate({"model": {"name": model}, "training": {"seed": seed}})
+        return {"config": c.model_dump(), "split": "fixed", "manifest": "verified", "labels": ["a"]}
+
+    assert comparison_key(identity("resnet18", 42)) == comparison_key(
+        identity("mobilenetv2_100", 1)
+    )

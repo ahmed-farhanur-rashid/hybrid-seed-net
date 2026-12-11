@@ -1,9 +1,9 @@
 import pytest
 
-from hybridseednet.config import Protocol
-from hybridseednet.data.datasets import loader
-from hybridseednet.data.manifest import audit
-from hybridseednet.data.splits import assign, make_split, read_split, train_subset, validate
+from src.config import Protocol
+from src.data.datasets import loader
+from src.data.manifest import audit
+from src.data.splits import assign, make_split, read_split, train_subset, validate
 
 
 def test_integration(project):
@@ -30,7 +30,7 @@ def test_integration(project):
 def test_constraints(project):
     root, c = project
     audit(root, c)
-    from hybridseednet.data.manifest import read_manifest
+    from src.data.manifest import read_manifest
 
     rows, _ = read_manifest(root, c)
     with pytest.raises(ValueError):

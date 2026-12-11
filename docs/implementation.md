@@ -162,3 +162,19 @@ outputs/       reports/contact-primary_v1/{sheet.jpg,lineage.json} (local)
 - The user override retires all historical-model implementation, parity, training and GPU-smoke requirements. No new proposed architecture or research hyperparameters were finalized. M8–M11 were not executed. All changes remain local, unstaged and uncommitted.
 
 The README contains the verified synthetic and real-data dry-run command sequences. The reproducibility guide covers environment setup, resume, diagnostics and bounded GPU reproduction.
+
+## Phase two, P0 and import migration
+
+Started at f09a874, rebuild/phase-one, with one user edit protecting the shared .venv symlink. Free SSD 203 GiB. Reconciled the private plan, two superseding specifications, OpenCode audit, Claude engineering review and Gemini literature audit with the actual implementation. The reviewer tables, reproduction code and diagnostic images are private, immutable inputs. No primary split, pilot weights or phase-two source modules were present. Historical paths above describe earlier revisions. The active Python import package is now src, with hsn as the CLI and hybridseednet as the distribution name.
+
+## Phase-two checklist and verification
+
+| Gate | Status | Evidence |
+|---|---|---|
+| P0 | Passed | Flattened the Python package before architecture work. Offline editable install and out-of-tree CLI succeeded. Original suite passed all 40 tests. |
+| P1 | Passed | All 5,190 files reconciled. Immutable assignment reproduced for 3,031 training, 757 validation and 1,262 confirmatory IDs. |
+| P2 | Passed | Updated reproducibility, restricted test access, compatible evaluation, pinned pretrained loading, optimizer, cache and matched-cohort reporting. Synthetic workers/resume and ledger regressions passed. |
+| P3 | Engineering passed, isolation failed | A6 passed 384/512 deterministic pretrained BF16 checks. An accepted mask selected the frame edge. A complete control patch landed on the excluded seed. Outside-mask color achieved 506/757 exact validation predictions. |
+| P4 | Stopped at entry | Zero primary-data neural runs. All twelve planned positions and their disposition appear in the experimental handover. |
+
+Final verification passed 61 CPU tests with 28 Python fork deprecation warnings in 31.52 s. Ruff lint and formatting passed. Two fits produced byte-identical predictions for all six controls on the fixed validation IDs. The handover records the area-resampling correction, audit fingerprints, numerical results, evidence paths and commands. [Phase-two handover](phase_two.md)

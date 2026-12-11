@@ -8,7 +8,9 @@ import shutil
 import tempfile
 import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from itertools import repeat
 from pathlib import Path
 
 import numpy as np
@@ -174,6 +176,8 @@ def inspect_row(raw, rel, record, exists):
         "evidence": record.get("evidence", ""),
         "sha256": "",
         "pixel_sha256": "",
+        "exif_orientation": "",
+        "bytes": 0,
         "width": 0,
         "height": 0,
         "format": "",
@@ -185,8 +189,12 @@ def inspect_row(raw, rel, record, exists):
     if exists:
         path = confined(raw, rel)
         result["sha256"] = file_hash(path)
+        result["bytes"] = path.stat().st_size
         try:
             img, fmt = decode(path)
+            if fmt != "DNG":
+                with Image.open(path) as header:
+                    result["exif_orientation"] = int(header.getexif().get(274, 1))
             digest = hashlib.sha256(f"RGB:{img.size}:".encode())
             digest.update(img.tobytes())
             result.update(
@@ -251,17 +259,30 @@ def manifest_dir(root, cfg):
     return confined(root, "data/manifests/" + cfg.data.version)
 
 
-def audit(root, cfg):
+def audit(root, cfg, workers=0):
     raw, listed, actual = source(root, cfg)
     target = manifest_dir(root, cfg)
     with bundle(target) as dest:
         if not listed:
             raise ValueError("empty source CSV")
         shutil.copyfile(raw / "dataset.csv", dest / "source.csv")
-        rows = [
-            inspect_row(raw, p, listed.get(p, {}), p in actual)
-            for p in sorted(actual | set(listed))
-        ]
+        paths = sorted(actual | set(listed))
+        if workers:
+            if workers not in range(1, 17):
+                raise ValueError("audit workers must be between zero and sixteen")
+            with ProcessPoolExecutor(workers) as pool:
+                rows = list(
+                    pool.map(
+                        inspect_row,
+                        repeat(raw),
+                        paths,
+                        (listed.get(p, {}) for p in paths),
+                        (p in actual for p in paths),
+                        chunksize=8,
+                    )
+                )
+        else:
+            rows = [inspect_row(raw, p, listed.get(p, {}), p in actual) for p in paths]
         groups = duplicates(rows)
         write_csv(dest / "manifest.csv", rows)
         write_csv(dest / "near_pairs.csv", near_pairs(rows), ["first", "second", "distance"])

@@ -1,0 +1,26 @@
+data:
+  view: isolated
+  size: 384
+  rotation: 0.0
+model:
+  name: convnext_dino
+  variant: A6
+  mode: multi_task
+  pretrained: true
+  weights_revision: 8e953102486d832f58e073cb4080f04001bb71ca
+  weights_sha256: afa69ae6094b5b04a48810de78c52c92d4cbb6d9436462f07bf36defb09e26c1
+training:
+  device: cuda
+  precision: bf16
+  deterministic: true
+  seed: 42
+  batch: 4
+  accumulation: 8
+  epochs: 20
+  patience: 6
+  lr: 0.0005
+  backbone_lr: 0.00005
+  weight_decay: 0.03
+  clip: 1.0
+  warmup: 0.075
+  schedule: cosine

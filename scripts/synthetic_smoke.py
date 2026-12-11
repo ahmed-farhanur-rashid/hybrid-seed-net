@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from hybridseednet.schema import vocabulary
+from src.schema import vocabulary
 
 
 def main():

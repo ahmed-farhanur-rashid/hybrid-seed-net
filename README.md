@@ -1,6 +1,6 @@
 # HybridSeedNet research infrastructure
 
-This package supports a primary-image study of recorded seed source category, crop and visible condition. Phase 1 delivers the data, baseline, training and evaluation infrastructure. The empirical study and proposed architecture await separate approval. No primary-data performance result is available.
+This package supports a primary-image study of recorded seed source category, crop and visible condition. The SEEDRA candidate and its matched baselines are implemented. Development controls exposed a foreground mask that selected a frame edge and treated the seed as background. The neural pilot stopped before training. The frozen cohort has 3,031 training, 757 validation and 1,262 confirmatory images. [Phase-two handover and reproduction](docs/phase_two.md)
 
 ## Quickstart
 
@@ -36,21 +36,21 @@ The input manifest is `data/dataset.csv`, with relative paths under `data/licens
 ## Working tree
 
 ```text
-configs/                 defaults, one model preset, one synthetic experiment preset
-src/hybridseednet/
+configs/                 defaults, model presets, frozen development and synthetic protocols
+src/
   cli.py config.py schema.py
   data/                  audit, image representations, partitions and datasets
-  models/                standard encoder registry and classification heads
+  models/                encoder registry, native heads and SEEDRA evidence readout
   training/              shared engine, run records, checkpointing and matrix
   evaluation/            metrics, reports, comparison and diagnostics
-scripts/                 bounded CPU and GPU synthetic workflows
+scripts/                 synthetic checks, pinned weight retrieval and validation patch inspection
 tests/                   offline fixtures and integration checks
 docs/                    dataset, architecture, methodology, experiments and handover
 models/<model>/<run>/    local best.pt and last.pt
 outputs/runs/<run>/      local metadata, history, validation reports and predictions
-outputs/reports/         local audit contact sheets and classical control reports
+outputs/reports/         validation diagnostics, paired predictions and synthetic GPU measurements
 data/                    protected primary files, optional manifests, splits and caches
-no-upload/               protected local engineering plan
+no-upload/               private specifications, reviewer reports and source evidence
 ```
 
-For the exact test record, historical inventory and limitations, see the implementation handover. CLI examples for prediction, comparison and resume are in the reproducibility guide. [Implementation handover](docs/implementation.md) · [Reproducibility](docs/reproducibility.md) · [Dataset](docs/dataset.md) · [Methodology](docs/methodology.md) · [Architecture](docs/architecture.md) · [Future experiments](docs/experiments.md)
+For the exact test record, historical inventory and limitations, see the implementation handover. CLI examples for prediction, comparison and resume are in the reproducibility guide. [Implementation handover](docs/implementation.md) · [Reproducibility](docs/reproducibility.md) · [Dataset](docs/dataset.md) · [Methodology](docs/methodology.md) · [Architecture](docs/architecture.md) · [Experiments](docs/experiments.md)

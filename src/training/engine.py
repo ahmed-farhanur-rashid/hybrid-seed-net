@@ -1,6 +1,8 @@
 """Shared training loop. Only training and validation loaders are opened here."""
 
 import json
+import math
+import os
 import random
 import time
 
@@ -10,12 +12,21 @@ from sklearn.metrics import f1_score
 
 from ..data.datasets import loader
 from ..data.splits import read_split
+from ..evaluation.metrics import classification
 from ..models.classifier import Classifier, class_weights, objective, probabilities
 from . import runs
 
 
 def initialize(cfg):
     t = cfg.training
+    if t.device == "cuda" and t.deterministic:
+        current = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+        if current not in (":4096:8", ":16:8"):
+            if current or torch.cuda.is_initialized():
+                raise ValueError(
+                    "deterministic CUDA requires CUBLAS_WORKSPACE_CONFIG before initialization"
+                )
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     if t.device == "cuda" and (
         not torch.cuda.is_available()
         or (t.precision == "bf16" and not torch.cuda.is_bf16_supported())
@@ -28,30 +39,44 @@ def initialize(cfg):
     torch.backends.cudnn.benchmark = not t.deterministic
 
 
-def epoch_pass(model, batches, cfg, weights, optimizer=None, deadline=None):
+def epoch_pass(model, batches, cfg, weights, optimizer=None, deadline=None, scheduler=None):
     t = cfg.training
     training = optimizer is not None
     model.train(training)
+    started = time.monotonic()
     total = 0.0
     targets = []
     preds = []
     fallbacks = {}
+    steps = mass = 0
+    if training:
+        optimizer.zero_grad(set_to_none=True)
     with torch.set_grad_enabled(training):
-        for batch in batches:
+        for batch_index, batch in enumerate(batches, 1):
             if deadline and time.monotonic() >= deadline:
                 raise TimeoutError("execution time cap reached")
             x = batch["image"].to(t.device)
-            if training:
-                optimizer.zero_grad(set_to_none=True)
             with torch.autocast(t.device, dtype=torch.bfloat16, enabled=t.precision == "bf16"):
-                out = model(x)
+                out = model(x, batch) if cfg.model.variant != "A0" else model(x)
                 loss = objective(out, batch, cfg.model, weights)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite loss")
             if training:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-                optimizer.step()
+                (loss * len(x)).backward()
+                mass += len(x)
+                if batch_index % t.accumulation == 0 or batch_index == len(batches):
+                    for param in model.parameters():
+                        if param.grad is not None:
+                            param.grad.div_(mass)
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), t.clip, error_if_nonfinite=True
+                    )
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    if scheduler:
+                        scheduler.step()
+                    mass = 0
+                    steps += 1
             total += loss.item() * len(x)
             targets.extend(batch["joint"].tolist())
             preds.extend(
@@ -59,13 +84,22 @@ def epoch_pass(model, batches, cfg, weights, optimizer=None, deadline=None):
             )
             fallbacks.update({i: r for i, r in zip(batch["sample_id"], batch["fallback"]) if r})
     labels = range(2 ** len(cfg.model.attributes))
+    attribute_scores = {}
+    for bit, attribute in enumerate(reversed(cfg.model.attributes)):
+        actual = (np.asarray(targets) >> bit) & 1
+        predicted = (np.asarray(preds) >> bit) & 1
+        attribute_scores[attribute] = classification(actual, predicted, 2)
     return {
+        "attributes_from_joint": attribute_scores,
         "loss": total / len(targets),
         "accuracy": float(np.mean(np.equal(preds, targets))),
         "macro_f1": float(
             f1_score(targets, preds, labels=list(labels), average="macro", zero_division=0)
         ),
         "samples": len(targets),
+        "optimizer_steps": steps,
+        "batches": len(batches),
+        "samples_per_second": len(targets) / (time.monotonic() - started),
         "fallbacks": fallbacks,
     }
 
@@ -97,17 +131,44 @@ def train(
             raise ValueError("completed run is immutable")
         try:
             runs.state(run, "running")
-            model = Classifier(cfg, allow_weights=allow_weights, restore=bool(resume)).to(
-                cfg.training.device
-            )
+            model = Classifier(
+                cfg, allow_weights=allow_weights, restore=bool(resume), root=root
+            ).to(cfg.training.device)
+            groups = {}
+            for name, param in model.named_parameters():
+                if param.requires_grad:
+                    lr = (
+                        (
+                            cfg.training.backbone_lr
+                            or (5e-5 if cfg.model.pretrained else cfg.training.lr)
+                        )
+                        if name.startswith("encoder.")
+                        else cfg.training.lr
+                    )
+                    decay = (
+                        0
+                        if param.ndim <= 1 or name.endswith(".bias") or ".grn." in name
+                        else cfg.training.weight_decay
+                    )
+                    groups.setdefault((lr, decay), []).append(param)
             opt = torch.optim.AdamW(
-                model.parameters(), lr=cfg.training.lr, weight_decay=cfg.training.weight_decay
+                [
+                    {"params": params, "lr": lr, "weight_decay": wd}
+                    for (lr, wd), params in groups.items()
+                ]
             )
-            sched = (
-                torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg.training.epochs)
-                if cfg.training.schedule == "cosine"
-                else None
-            )
+            batches_per_epoch = len(loader(root, cfg, rows, mapping, "train"))
+            steps = math.ceil(batches_per_epoch / cfg.training.accumulation) * cfg.training.epochs
+            warm = round(steps * cfg.training.warmup)
+
+            def factor(step):
+                if warm and step < warm:
+                    return (step + 1) / warm
+                if cfg.training.schedule == "cosine":
+                    return 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, steps - warm)))
+                return 1.0
+
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, factor)
             history = []
             best = -1.0
             best_epoch = 0
@@ -142,7 +203,7 @@ def train(
                     if cfg.training.class_weights
                     else None
                 )
-                tr = epoch_pass(model, batches, cfg, weights, opt, deadline)
+                tr = epoch_pass(model, batches, cfg, weights, opt, deadline, sched)
                 val = epoch_pass(
                     model, loader(root, cfg, rows, mapping, "val"), cfg, weights, deadline=deadline
                 )
@@ -153,12 +214,14 @@ def train(
                         "train": tr,
                         "val": val,
                         "lr": opt.param_groups[0]["lr"],
+                        "learning_rates": [g["lr"] for g in opt.param_groups],
                         "seconds": time.monotonic() - started,
                     }
                 )
-                if sched:
-                    sched.step()
-                if val["macro_f1"] > best:
+                if (val["macro_f1"], val["accuracy"]) > (
+                    best,
+                    history[best_epoch - 1]["val"]["accuracy"] if best_epoch else -1,
+                ):
                     best, best_epoch = val["macro_f1"], epoch
                 digests["last"] = runs.save(
                     root,

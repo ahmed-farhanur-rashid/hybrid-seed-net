@@ -17,10 +17,12 @@ def parser():
     options(opts)
     opts.add_argument("--dry-run", action="store_true", help="Validate without writing")
     data = cmds.add_parser("data").add_subparsers(dest="operation", required=True)
-    for name in ("audit", "prepare", "migration", "contact-sheet", "split"):
+    for name in ("audit", "prepare", "migration", "contact-sheet", "split", "freeze", "masters"):
         op = data.add_parser(name)
         options(op)
         op.add_argument("--dry-run", action="store_true")
+        if name in ("audit", "masters"):
+            op.add_argument("--workers", type=int, default=0 if name == "audit" else 4)
         if name == "audit":
             op.add_argument(
                 "--exact-bytes", action="store_true", help="Hash size collisions during dry run"
@@ -41,8 +43,11 @@ def parser():
     mode = op.add_mutually_exclusive_group()
     mode.add_argument("--execute-approved-spec", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
-    for name in ("evaluate", "predict", "errors", "compare", "classical"):
+    for name in ("evaluate", "predict", "errors", "compare", "classical", "controls"):
         op = cmds.add_parser(name)
+        if name == "controls":
+            options(op)
+            continue
         if name == "classical":
             options(op)
             op.add_argument("--kind", choices=("color", "morphology_texture"), required=True)
@@ -57,6 +62,7 @@ def parser():
         op.add_argument("--run-id", required=True)
         if name == "evaluate":
             op.add_argument("--partition", choices=("val", "test"), default="val")
+            op.add_argument("--checkpoint", choices=("best", "last"), default="best")
             op.add_argument("--authorize-test", action="store_true")
         elif name == "predict":
             op.add_argument("--image", required=True)
@@ -72,7 +78,7 @@ def dispatch(a):
         from .evaluation.report import compare, evaluate, predict
 
         if a.command == "evaluate":
-            return evaluate(root, a.run_id, a.partition, a.authorize_test)
+            return evaluate(root, a.run_id, a.partition, a.authorize_test, a.checkpoint)
         if a.command == "predict":
             return predict(root, a.run_id, a.image)
         if a.command == "errors":
@@ -85,6 +91,10 @@ def dispatch(a):
 
         return matrix(root, a.spec, a.execute_approved_spec)
     cfg = load(root, a.model_preset, a.config, a.set)
+    if a.command == "controls":
+        from .evaluation.controls import controls
+
+        return controls(root, cfg)
     if a.command == "classical":
         from .evaluation.diagnostics import classical
 
@@ -104,6 +114,24 @@ def dispatch(a):
         from .data import manifest
         from .data.images import cached_view
 
+        if a.operation == "masters":
+            from .data.evidence import prepare_development
+
+            if a.dry_run:
+                from .data.splits import read_split
+
+                _, m, _, _ = read_split(root, cfg)
+                return {
+                    "samples": sum(p in ("train", "val") for p in m.values()),
+                    "destination": "data/preprocessed",
+                }
+            return prepare_development(root, cfg, a.workers)
+        if a.operation == "freeze":
+            from .data.holdout import freeze, reconcile
+
+            if a.dry_run:
+                return reconcile(root, cfg, root / "no-upload/agent-reviews/results")["fingerprint"]
+            return freeze(root, cfg)
         if a.operation == "split":
             from .data.splits import make_split
 
@@ -116,15 +144,27 @@ def dispatch(a):
                     manifest.inventory(root, cfg, a.exact_bytes),
                     destination=str(manifest.manifest_dir(root, cfg)),
                 )
-            return manifest.audit(root, cfg)
+            return manifest.audit(root, cfg, a.workers)
         if a.operation == "contact-sheet":
             from .schema import confined
 
             target = confined(root, "outputs/reports/contact-" + cfg.data.version)
             if a.dry_run:
                 return dict(manifest.inventory(root, cfg), destination=str(target))
+            from .data.holdout import SOURCE
+            from .schema import file_hash
+
+            if file_hash(root / cfg.data.raw / "dataset.csv") == SOURCE:
+                raise ValueError("use development-only diagnostic sheets for primary data")
             return manifest.contact_sheet(root, cfg, target)
-        rows, _ = manifest.read_manifest(root, cfg)
+        rows, meta = manifest.read_manifest(root, cfg)
+        from .data.holdout import SOURCE
+
+        if meta["source_sha256"] == SOURCE:
+            from .data.splits import read_split
+
+            _, mapping, _, _ = read_split(root, cfg)
+            rows = [r for r in rows if mapping.get(r["sample_id"]) in ("train", "val")]
         eligible = [
             r for r in rows if r["eligible"] and (not a.sample_id or r["sample_id"] == a.sample_id)
         ]

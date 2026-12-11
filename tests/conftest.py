@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from hybridseednet.config import Config
-from hybridseednet.schema import vocabulary
+from src.config import Config
+from src.schema import vocabulary
 
 
 def fixture_project(root, per_class=5):

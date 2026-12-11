@@ -104,3 +104,38 @@ def summarize(records, cfg):
             )
         tasks[a] = task
     return {"joint": joint, "attributes": tasks}
+
+
+def paired_interval(left, right, groups, n, seed):
+    """Paired percentile interval, resampling whole fixed near-pair components."""
+    groupids = {}
+    tables = []
+    for i, row in left.items():
+        group = groups.get(i, i)
+        if group not in groupids:
+            groupids[group] = len(tables)
+            tables.append(np.zeros((2, n, n), int))
+        cells = tables[groupids[group]]
+        for k, p in enumerate((row, right[i])):
+            cells[k, row["truth"], p["prediction"]] += 1
+    tables = np.array(tables)
+
+    def delta(cm):
+        tp = np.diagonal(cm, axis1=-2, axis2=-1)
+        accuracy = tp.sum(-1) / cm.sum((-1, -2))
+        denominator = cm.sum(-1) + cm.sum(-2)
+        f1 = (2 * tp / np.maximum(denominator, 1)).mean(-1)
+        return np.stack((accuracy[..., 1] - accuracy[..., 0], f1[..., 1] - f1[..., 0]), axis=-1)
+
+    rng = np.random.default_rng(seed)
+    obs = delta(tables.sum(0))
+    draws = [delta(tables[rng.integers(len(tables), size=len(tables))].sum(0)) for _ in range(1000)]
+    ci = np.quantile(draws, [0.025, 0.975], axis=0).T
+    return {
+        "accuracy_delta": float(obs[0]),
+        "macro_f1_delta": float(obs[1]),
+        "accuracy_ci95": ci[0].tolist(),
+        "macro_f1_ci95": ci[1].tolist(),
+        "resampling_groups": len(tables),
+        "replicates": 1000,
+    }

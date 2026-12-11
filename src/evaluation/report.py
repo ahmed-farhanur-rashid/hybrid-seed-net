@@ -23,24 +23,32 @@ from ..training.engine import initialize
 from .metrics import summarize
 
 
-def restore(root, rid):
+def restore(root, rid, checkpoint="best"):
     run, meta, cfg = runs.get(root, rid)
     if json.loads(confined(run, "state.json").read_text())["status"] != "completed":
         raise ValueError("completed run required")
     rows, m, manifest, split = read_split(root, cfg)
-    if runs.identity(cfg, manifest, split) != meta["identity"]:
+    current = runs.identity(cfg, manifest, split)
+    ignored = {"implementation", "versions"}
+    if {k: v for k, v in current.items() if k not in ignored} != {
+        k: v for k, v in meta["identity"].items() if k not in ignored
+    }:
         raise ValueError("evaluation identity mismatch")
     initialize(cfg)
     model = Classifier(cfg, restore=True).to(cfg.training.device).eval()
-    ck = runs.load_checkpoint(root, meta, "best", model)
+    ck = runs.load_checkpoint(root, meta, checkpoint, model)
     return run, meta, cfg, rows, m, model, ck["epoch"]
 
 
-def predict_batch(model, x, cfg):
+def predict_batch(model, x, cfg, batch=None):
     with torch.autocast(
         cfg.training.device, dtype=torch.bfloat16, enabled=cfg.training.precision == "bf16"
     ):
-        out = model(x.to(cfg.training.device))
+        out = (
+            model(x.to(cfg.training.device), batch)
+            if cfg.model.variant != "A0"
+            else model(x.to(cfg.training.device))
+        )
     probs = probabilities(out, cfg.model.attributes)
     result = []
     for i in range(len(x)):
@@ -93,7 +101,7 @@ def figures(dest, metrics, names):
     plt.close(fig)
 
 
-def profile(model, x, cfg):
+def profile(model, x, cfg, batch=None):
     device = cfg.training.device
     x = x.to(device)
 
@@ -106,16 +114,18 @@ def profile(model, x, cfg):
         torch.autocast(device, dtype=torch.bfloat16, enabled=cfg.training.precision == "bf16"),
     ):
         for _ in range(2):
-            model(x)
+            model(x, batch) if cfg.model.variant != "A0" else model(x)
         sync()
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
         for _ in range(5):
-            model(x)
+            model(x, batch) if cfg.model.variant != "A0" else model(x)
         sync()
+    elapsed = time.perf_counter() - start
     return {
-        "batch_latency_ms": (time.perf_counter() - start) * 200,
+        "batch_latency_ms": elapsed * 200,
+        "samples_per_second": 5 * len(x) / elapsed,
         "warmup": 2,
         "repeats": 5,
         "batch": len(x),
@@ -126,16 +136,23 @@ def profile(model, x, cfg):
     }
 
 
-def evaluate(root, rid, partition="val", authorize_test=False):
+def evaluate(root, rid, partition="val", authorize_test=False, checkpoint="best"):
     if partition not in ("val", "test") or (partition == "test" and not authorize_test):
         raise ValueError("test evaluation requires explicit authorization")
-    run, meta, cfg, rows, m, model, epoch = restore(root, rid)
+    run, meta, cfg, rows, m, model, epoch = restore(root, rid, checkpoint)
+    access = (
+        (rid, file_hash(confined(root, meta["checkpoints"][checkpoint])), meta["identity"]["split"])
+        if partition == "test"
+        else None
+    )
     dest = confined(run, f"evaluations/{partition}-{uuid.uuid4().hex[:12]}")
     records = []
     started = time.perf_counter()
     with torch.inference_mode():
-        for b in loader(root, cfg, rows, m, partition):
-            preds = predict_batch(model, b["image"], cfg)
+        for b in loader(root, cfg, rows, m, partition, checkpoint_access=access):
+            if not records:
+                representative = b
+            preds = predict_batch(model, b["image"], cfg, b)
             for i, r in enumerate(preds):
                 records.append(
                     dict(
@@ -154,6 +171,12 @@ def evaluate(root, rid, partition="val", authorize_test=False):
     metrics = summarize(records, cfg)
     labels = vocabulary(cfg.model.attributes)
     names = ["/".join(v) for v in labels["joint"]]
+    strata = {}
+    for r in records:
+        strata.setdefault("mask_failed" if r["fallback"] else "mask_passed", []).append(r)
+    metrics["mask_strata"] = {
+        k: dict(samples=len(rs), **summarize(rs, cfg)) for k, rs in strata.items()
+    }
     evidence = {
         "run_id": rid,
         "checkpoint_epoch": epoch,
@@ -161,11 +184,12 @@ def evaluate(root, rid, partition="val", authorize_test=False):
         "partition": partition,
         "labels": labels,
         "probability_type": "factorized" if cfg.model.mode == "multi_task" else "joint_softmax",
-        "best_sha256": file_hash(confined(root, meta["checkpoints"]["best"])),
+        "checkpoint": checkpoint,
+        "checkpoint_sha256": file_hash(confined(root, meta["checkpoints"][checkpoint])),
         "seconds": seconds,
         "parameters": sum(p.numel() for p in model.parameters()),
         "trainable": sum(p.numel() for p in model.parameters() if p.requires_grad),
-        "profile": profile(model, b["image"], cfg),
+        "profile": profile(model, representative["image"], cfg, representative),
     }
     with bundle(dest) as stage:
         (stage / "metrics.json").write_text(canonical(metrics))
@@ -200,19 +224,30 @@ def evaluate(root, rid, partition="val", authorize_test=False):
 
 
 def predict(root, rid, image):
-    _, _, cfg, _, _, model, _ = restore(root, rid)
+    _, _, cfg, rows, m, model, _ = restore(root, rid)
+    if file_hash(Path(image)) in {r["sha256"] for r in rows if m.get(r["sample_id"]) == "test"}:
+        raise ValueError("confirmatory image blocked from prediction")
     img, _ = decode(Path(image))
-    x, reason = tensor_image(img, cfg)
+    batch = None
+    if cfg.data.view in ("isolated", "isolated_gray", "full_frame", "padded_crop"):
+        from torch.utils.data import default_collate
+
+        from ..data.datasets import master_tensors
+        from ..data.evidence import make_master
+
+        batch = default_collate([master_tensors(make_master(img), cfg)])
+        x, reason = batch["image"][0], batch["fallback"][0]
+    else:
+        x, reason = tensor_image(img, cfg)
     with torch.inference_mode():
-        result = predict_batch(model, x[None], cfg)[0]
+        result = predict_batch(model, x[None], cfg, batch)[0]
     return dict(result, run_id=rid, fallback=reason, labels=vocabulary(cfg.model.attributes))
 
 
 def comparison_key(ident):
     cfg = ident["config"]
     return [
-        ident["implementation"],
-        ident["versions"],
+        ident.get("prediction_contract"),
         ident["manifest"],
         ident["split"],
         ident["labels"],
@@ -237,6 +272,8 @@ def compare(root, left, right):
                 or e["split"] != meta["identity"]["split"]
             ):
                 raise ValueError("invalid evaluation provenance")
+            if e["partition"] == "test":
+                raise ValueError("development comparison excludes confirmatory evaluations")
             seed = cfg.training.seed
             if seed in entries or (model and model != cfg.model.model_dump()):
                 raise ValueError("duplicate seed or mixed model in comparison cohort")
@@ -249,7 +286,18 @@ def compare(root, left, right):
                 raise ValueError("prediction provenance mismatch")
             _, m, _, _ = read_split(root, cfg)
             coverage([i for i, p in m.items() if p == e["partition"]], records)
-            entries[seed] = (comparison_key(meta["identity"]), e["partition"], records)
+            from ..data.splits import split_dir
+
+            grouping = json.loads((split_dir(root, cfg) / "split.json").read_text()).get(
+                "groups", {}
+            )
+            entries[seed] = (
+                comparison_key(meta["identity"]),
+                e["partition"],
+                records,
+                grouping,
+                len(e["labels"]["joint"]),
+            )
         return entries
 
     a, b = cohort(left), cohort(right)
@@ -263,11 +311,13 @@ def compare(root, left, right):
         bb = {r["sample_id"]: r for r in b[seed][2]}
         if aa.keys() != bb.keys() or any(r["truth"] != bb[i]["truth"] for i, r in aa.items()):
             raise ValueError("unmatched paired samples")
-        d = [
-            int(bb[i]["prediction"] == r["truth"]) - int(r["prediction"] == r["truth"])
-            for i, r in aa.items()
-        ]
-        deltas.append({"seed": seed, "samples": len(d), "accuracy_delta": float(np.mean(d))})
+        from .metrics import paired_interval
+
+        deltas.append(
+            dict(
+                seed=seed, samples=len(aa), **paired_interval(aa, bb, a[seed][3], a[seed][4], seed)
+            )
+        )
     values = [r["accuracy_delta"] for r in deltas]
     return {
         "direction": "right minus left",

@@ -6,11 +6,12 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from ..data.datasets import tensor_image
+from ..data.datasets import Samples
 from ..data.images import decode, foreground, letterbox
 from ..data.manifest import bundle, write_csv
 from ..data.splits import read_split, train_subset
@@ -74,7 +75,7 @@ def classical(root, cfg, kind):
             f, reason = features(img, kind)
             if reason:
                 failures[r["sample_id"]] = reason
-                continue
+                f = [np.nan] * 6
             x.append(f)
             y.append(joint_id([r[a] for a in cfg.model.attributes], cfg.model.attributes))
             ids.append(r["sample_id"])
@@ -85,7 +86,9 @@ def classical(root, cfg, kind):
     if len(set(ty)) != 2 ** len(cfg.model.attributes) or not vids:
         raise ValueError(f"insufficient class coverage after extraction: {failures}")
     pipeline = make_pipeline(
-        StandardScaler(), LogisticRegression(max_iter=500, random_state=cfg.training.seed)
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        StandardScaler(),
+        LogisticRegression(max_iter=500, random_state=cfg.training.seed),
     )
     pipeline.fit(tx, ty)
     pred = pipeline.predict(vx).tolist()
@@ -100,7 +103,7 @@ def classical(root, cfg, kind):
             "val_ids": vids,
             "failures": failures,
             "config": cfg.model_dump(),
-            "scaler_mean": pipeline[0].mean_.tolist(),
+            "scaler_mean": pipeline[1].mean_.tolist(),
             "metrics": classification(vy, pred, 2 ** len(cfg.model.attributes)),
         }
         (stage / "control.json").write_text(canonical(results))
@@ -111,13 +114,13 @@ def classical(root, cfg, kind):
     return dest.relative_to(root).as_posix()
 
 
-def cam_image(model, x, index, layer):
+def cam_image(model, x, index, layer, batch=None):
     acts = []
     handle = model.encoder.get_submodule(layer).register_forward_hook(
         lambda module, args, out: acts.append(out)
     )
     try:
-        outputs = model(x)
+        outputs = model(x, batch)
         if "joint" in outputs:
             score = outputs["joint"][0, index]
         else:
@@ -147,15 +150,15 @@ def inspect_errors(root, rid, limit=8, cam=False):
     candidates = sorted(
         (r for r in rows if m.get(r["sample_id"]) == "val"), key=lambda r: r["sample_id"]
     )
-    for r in candidates[: 8 * limit]:
-        path = confined(confined(root, cfg.data.raw), r["relative_path"])
-        if file_hash(path) != r["sha256"]:
-            raise ValueError("source hash mismatch")
-        img, _ = decode(path)
-        x, reason = tensor_image(img, cfg)
-        x = x[None].to(cfg.training.device)
+    from torch.utils.data import default_collate
+
+    subset = Samples(root, cfg, candidates[: 8 * limit], "val")
+    for i, r in enumerate(subset.rows):
+        batch = default_collate([subset[i]])
+        reason = batch["fallback"][0]
+        x = batch["image"].to(cfg.training.device)
         with torch.no_grad():
-            pred = predict_batch(model, x, cfg)[0]["prediction"]
+            pred = predict_batch(model, x, cfg, batch)[0]["prediction"]
         truth = joint_id([r[a] for a in cfg.model.attributes], cfg.model.attributes)
         if pred == truth:
             continue
@@ -165,7 +168,9 @@ def inspect_errors(root, rid, limit=8, cam=False):
         ).clamp(0, 1)
         tile = Image.fromarray((shown.permute(1, 2, 0).numpy() * 255).astype("uint8"))
         if cam:
-            tile = Image.blend(tile, cam_image(model, x, pred, spec.cam).convert("RGB"), 0.45)
+            tile = Image.blend(
+                tile, cam_image(model, x, pred, spec.cam, batch).convert("RGB"), 0.45
+            )
         tiles.append(letterbox(tile, 144))
         selected.append(
             {

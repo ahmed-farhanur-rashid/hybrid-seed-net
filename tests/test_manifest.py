@@ -1,9 +1,9 @@
 import pytest
 from PIL import Image
 
-from hybridseednet.data.images import cached_view, decode, representation
-from hybridseednet.data.manifest import audit, inventory, migration, near_pairs, read_manifest
-from hybridseednet.schema import file_hash
+from src.data.images import cached_view, decode, representation
+from src.data.manifest import audit, inventory, migration, near_pairs, read_manifest
+from src.schema import file_hash
 
 
 def test_integrity(project):
@@ -72,7 +72,7 @@ def test_paths(project, bad):
 
 
 def test_pixel_conflicts_and_stable_ids(project):
-    from hybridseednet.data.manifest import exact_summary, source
+    from src.data.manifest import exact_summary, source
 
     root, cfg = project
     raw, _, actual = source(root, cfg)
